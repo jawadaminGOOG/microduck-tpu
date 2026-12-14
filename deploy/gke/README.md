@@ -1,0 +1,18 @@
+# GKE TPU Deployment Template
+
+`jobset.template.yaml` is intentionally parameterized so no cluster names, namespaces, or GCS bucket paths are tracked in git.
+
+## Local Setup
+
+1. Copy your private environment values into a git-ignored `deploy/local.env` file:
+   - `KUBE_CONTEXT`, `NAMESPACE`, `LOCAL_QUEUE`, `PRIORITY_CLASS`
+   - `TORCHTPU_IMAGE` (e.g. `us-docker.pkg.dev/ml-oss-artifacts-published/torch-tpu-public-release-container/torch-tpu:0.3.0-rc1`)
+   - `GCS_CACHE_ROOT` (must have GCS write IAM before enabling `TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT`)
+2. Keep the `emptyDir: {medium: Memory}` mount at `/dev/shm`: both TorchTPU's Tier-2 cache and `tpu_dist` process-group store write to `/dev/shm`, which can overflow GKE's default 64 MiB limit.
+3. For 8-core DDP (`2x2x1` TPU v7x), launch from the parent shell after:
+   ```bash
+   export JAX_PLATFORMS=cpu
+   export TORCH_TPU_TOPOLOGY="2,2,1,2"
+   eval "$(python3 -m torch.tpu.distributed | sed 's/^/export /')"
+   ```
+4. Never use `kubectl delete --force --grace-period=0` on TPU pods; wait for `0` pods before resubmitting.

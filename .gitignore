@@ -1,0 +1,25 @@
+# Python & virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Local / private deployment configs (NEVER commit internal cluster/bucket names)
+deploy/local.env
+deploy/*.local.yaml
+deploy/*.local.sh
+
+# Training outputs, checkpoints, assets & media
+checkpoints/
+runs/
+assets_cache/
+*.onnx
+*.pt
+*.pkl
+*.mp4
+*.gif
+*.log
