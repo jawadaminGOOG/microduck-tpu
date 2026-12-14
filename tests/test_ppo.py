@@ -209,3 +209,144 @@ def test_rollout_reset_wrapper_truncation_terminal_obs_and_ddp_curriculum():
     clamped_state, _ = wrapper.step(clamped_state, jnp.zeros((3, 2), dtype=jnp.float32))
     assert int(clamped_state.info[PRESERVE][0]) == near_max
     assert int(clamped_state.info[PRESERVE][0]) * wrapper.num_envs <= MAX_SAFE_EXPERIENCE
+
+
+def _make_synthetic_batch(
+    model,
+    obs_mean: torch.Tensor,
+    obs_std: torch.Tensor,
+    *,
+    num_steps: int = 8,
+    num_envs: int = 16,
+    obs_dim: int = 12,
+    priv_dim: int = 16,
+    action_dim: int = 4,
+    seed: int = 0,
+    obs_shift: float = 0.0,
+):
+    from microduck_tpu.bridge.fused_rollout import RolloutBatch
+
+    gen = torch.Generator().manual_seed(seed)
+    obs = torch.randn((num_steps, num_envs, obs_dim), generator=gen) + obs_shift
+    priv = torch.randn((num_steps, num_envs, priv_dim), generator=gen) + obs_shift
+    term_priv = torch.randn((num_steps, num_envs, priv_dim), generator=gen)
+    final_priv = torch.randn((num_envs, priv_dim), generator=gen)
+    with torch.no_grad():
+        mu = model.actor.mean(obs, obs_mean, obs_std)
+        std = model.actor.clamped_std()
+        actions = mu + std * torch.randn((num_steps, num_envs, action_dim), generator=gen)
+        log_probs, _, _ = model.actor.evaluate_actions(obs, actions, obs_mean, obs_std)
+    rewards = torch.randn((num_steps, num_envs), generator=gen)
+    dones = (torch.rand((num_steps, num_envs), generator=gen) > 0.85).to(torch.float32)
+    truncs = (dones * (torch.rand((num_steps, num_envs), generator=gen) > 0.5).to(torch.float32))
+    return RolloutBatch(
+        obs=obs,
+        priv_obs=priv,
+        terminal_priv_obs=term_priv,
+        actions=actions,
+        log_probs=log_probs,
+        rewards=rewards,
+        dones=dones,
+        truncations=truncs,
+        final_priv_obs=final_priv,
+    )
+
+
+def test_ppo_trainer_epoch0_kl_zero_and_post_epoch_norm_update():
+    from microduck_tpu.config import PPOConfig
+    from microduck_tpu.rl.networks import ActorCritic
+    from microduck_tpu.rl.ppo import PPOTrainer
+
+    torch.manual_seed(42)
+    cfg = PPOConfig(hidden_sizes=(32, 16), num_minibatches=4, updates_per_batch=3)
+    model = ActorCritic(12, 16, 4, hidden_sizes=cfg.hidden_sizes)
+    obs_norm = RunningNormalizer(12, eps=cfg.obs_norm_eps)
+    priv_norm = RunningNormalizer(16, eps=cfg.obs_norm_eps)
+    trainer = PPOTrainer(
+        model, obs_norm, priv_norm, cfg, device=torch.device("cpu"), compile_ppo=False, seed=7
+    )
+
+    before_w = model.actor.layers[0].weight.detach().clone()
+    obs_mean, obs_std = obs_norm.frozen_stats()
+    batch = _make_synthetic_batch(model, obs_mean, obs_std, seed=11, obs_shift=2.5)
+    assert float(obs_norm.count) == 0.0
+
+    metrics = trainer.update(batch, obs_mean, obs_std)
+    # Epoch-0 minibatch-0 uses identical frozen stats & pre-step weights -> exact 0 KL.
+    assert abs(metrics.epoch0_kl) < 1e-6
+    assert np.isfinite(metrics.loss) and np.isfinite(metrics.grad_norm)
+    # Weights updated and normalizer stats updated AFTER PPO epochs.
+    assert not torch.allclose(before_w, model.actor.layers[0].weight)
+    assert float(obs_norm.count) == float(8 * 16)
+    assert torch.allclose(obs_norm.mean, batch.obs.reshape(-1, 12).mean(dim=0), atol=1e-5)
+
+
+def _ddp_gloo_worker(rank: int, world_size: int, init_file: str, out_dir: str) -> None:
+    import torch.distributed as dist
+    from microduck_tpu.config import PPOConfig
+    from microduck_tpu.rl.networks import ActorCritic
+    from microduck_tpu.rl.ppo import PPOTrainer
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        # Deliberately seed ranks differently before sync_initial_state!
+        torch.manual_seed(100 + rank)
+        cfg = PPOConfig(hidden_sizes=(16, 16), num_minibatches=2, updates_per_batch=2)
+        model = ActorCritic(8, 10, 4, hidden_sizes=cfg.hidden_sizes)
+        obs_norm = RunningNormalizer(8, eps=cfg.obs_norm_eps)
+        priv_norm = RunningNormalizer(10, eps=cfg.obs_norm_eps)
+        trainer = PPOTrainer(
+            model, obs_norm, priv_norm, cfg, device=torch.device("cpu"), compile_ppo=False, seed=rank
+        )
+        trainer.sync_initial_state(src_rank=0)
+
+        for step_i in range(2):
+            obs_mean, obs_std = obs_norm.frozen_stats()
+            # Different shifted distributions per rank to test Chan parallel Welford + grad averaging.
+            batch = _make_synthetic_batch(
+                model,
+                obs_mean,
+                obs_std,
+                num_steps=4,
+                num_envs=8,
+                obs_dim=8,
+                priv_dim=10,
+                action_dim=4,
+                seed=50 * step_i + rank,
+                obs_shift=float(rank * 4.0 - 2.0),
+            )
+            trainer.update(batch, obs_mean, obs_std)
+
+        torch.save(
+            {
+                "params": [p.detach().cpu() for p in model.parameters()],
+                "obs_mean": obs_norm.mean.cpu(),
+                "obs_m2": obs_norm.m2.cpu(),
+                "obs_count": obs_norm.count.cpu(),
+                "lr": trainer.current_lr,
+            },
+            f"{out_dir}/rank_{rank}.pt",
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ppo_trainer_ddp_gloo_matches_weights_and_chan_normalizer(tmp_path):
+    import torch.multiprocessing as mp
+
+    init_file = str(tmp_path / "dist_init")
+    mp.spawn(_ddp_gloo_worker, args=(2, init_file, str(tmp_path)), nprocs=2, join=True)
+
+    r0 = torch.load(tmp_path / "rank_0.pt", weights_only=False)
+    r1 = torch.load(tmp_path / "rank_1.pt", weights_only=False)
+    for p0, p1 in zip(r0["params"], r1["params"], strict=True):
+        assert torch.allclose(p0, p1, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(r0["obs_mean"], r1["obs_mean"], atol=1e-6)
+    assert torch.allclose(r0["obs_m2"], r1["obs_m2"], atol=1e-5)
+    assert float(r0["obs_count"]) == float(r1["obs_count"]) == float(2 * 2 * 4 * 8)
+    assert r0["lr"] == r1["lr"]
