@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
+from typing import Any
+
+from microduck_tpu.envs.layout import MANIFEST_SLOTS
 
 SUPPORTED_CONTRACTS: frozenset[tuple[int, int]] = frozenset({(61, 14), (65, 15)})
+_UNSET_SLOT: Any = object()
 
 # PyTorch float32 matmul precision <-> JAX default_matmul_precision mapping.
 TORCH_TO_JAX_PRECISION: dict[str, str] = {
@@ -45,6 +50,9 @@ class EnvConfig:
     episode_length: int = 1000
     nominal: bool = False
     mjx_jacobian: str = "sparse"
+    collision_mode: str = "primitive"
+    assets_dir: str | None = None
+    trick_spec_path: str | None = None
 
     def __post_init__(self) -> None:
         if self.impl != "jax":
@@ -56,6 +64,12 @@ class EnvConfig:
             raise ValueError(
                 f"Unsupported mjx_jacobian={self.mjx_jacobian!r}; expected 'sparse', 'dense', or 'auto'."
             )
+        if self.collision_mode not in ("primitive", "mesh"):
+            raise ValueError(
+                f"Unsupported collision_mode={self.collision_mode!r}; expected 'primitive' or 'mesh'."
+            )
+        if self.task == "declarative_trick" and not self.trick_spec_path:
+            raise ValueError("task='declarative_trick' requires trick_spec_path.")
         if self.num_envs <= 0:
             raise ValueError(f"num_envs must be positive, got {self.num_envs}.")
         if self.episode_length <= 0:
@@ -162,17 +176,29 @@ class ExportConfig:
     task_id: str = "Mjlab-Velocity-Flat-MicroDuck"
     training_repo: str = "microduck-on-tpu"
     kind: str = "perpetual"
-    slot: str | None = "walk"
+    slot: str | None = _UNSET_SLOT
     duration_s: float | None = None
     unwind_s: float | None = None
+    name: str = "policy"
+    entry_pose: str = "standing"
+    idle_twist: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     def __post_init__(self) -> None:
+        if self.slot is _UNSET_SLOT:
+            resolved_slot = "walk" if (self.kind == "perpetual" and self.unwind_s is None) else None
+            object.__setattr__(self, "slot", resolved_slot)
         pair = (self.obs_dim, self.action_dim)
         if pair not in SUPPORTED_CONTRACTS:
             raise ValueError(
                 f"Unsupported policy contract ({self.obs_dim}, {self.action_dim}); "
                 f"expected one of {sorted(SUPPORTED_CONTRACTS)}."
             )
+        if self.mouth not in ("robot", "policy"):
+            raise ValueError(f"mouth must be 'robot' or 'policy', got {self.mouth!r}.")
+        if not self.name or "/" in self.name or self.name != self.name.strip():
+            raise ValueError(f"name must be a bare word without '/', got {self.name!r}.")
+        if len(self.idle_twist) != 3:
+            raise ValueError(f"idle_twist must be a 3-tuple, got {self.idle_twist!r}.")
         if pair == (61, 14):
             if self.layout is not None:
                 raise ValueError(
@@ -186,12 +212,26 @@ class ExportConfig:
             )
         if self.kind not in ("episodic", "perpetual"):
             raise ValueError(f"kind must be 'episodic' or 'perpetual', got {self.kind!r}.")
-        if self.kind == "episodic" and (self.duration_s is None or self.duration_s <= 0.0):
-            raise ValueError("episodic policies require positive duration_s.")
-        if self.kind == "perpetual" and self.slot is None and (
-            self.unwind_s is None or self.unwind_s <= 0.0
+        if self.slot is not None and self.slot not in MANIFEST_SLOTS:
+            raise ValueError(f"slot must be one of {MANIFEST_SLOTS}, got {self.slot!r}.")
+        if self.kind == "episodic" and self.slot == "walk":
+            raise ValueError("episodic policies must not use slot='walk'.")
+        if self.duration_s is not None and (
+            not math.isfinite(self.duration_s) or self.duration_s <= 0.0
         ):
+            raise ValueError(f"duration_s must be finite and positive, got {self.duration_s!r}.")
+        if self.unwind_s is not None and (
+            not math.isfinite(self.unwind_s) or self.unwind_s <= 0.0
+        ):
+            raise ValueError(f"unwind_s must be finite and positive, got {self.unwind_s!r}.")
+        if self.kind == "episodic" and self.duration_s is None:
+            raise ValueError("episodic policies require positive duration_s.")
+        if self.kind == "perpetual" and self.slot is None and self.unwind_s is None:
             raise ValueError("perpetual held-pose policies require positive unwind_s when slot is None.")
+        if self.kind == "perpetual" and self.duration_s is not None:
+            raise ValueError("perpetual policies must leave duration_s unset (None).")
+        if self.kind == "episodic" and self.unwind_s is not None:
+            raise ValueError("episodic policies must leave unwind_s unset (None).")
 
     @property
     def model_api(self) -> int:

@@ -1,5 +1,7 @@
 # Python & virtualenvs
 .venv/
+.venv-eval/
+showcase_out/
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -17,9 +19,19 @@ deploy/*.local.sh
 checkpoints/
 runs/
 assets_cache/
+candidates/
+review_queue/
+skill_bank/
+*.stl
 *.onnx
 *.pt
 *.pkl
 *.mp4
 *.gif
 *.log
+
+# Local UI design scratch artifacts
+.impeccable/mocks/
+.impeccable/review/
+.impeccable/build/
+.impeccable/questions/

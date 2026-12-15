@@ -4,17 +4,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import onnx
-from onnx import TensorProto, helper, numpy_helper
 import onnxruntime as ort
-import torch
+from onnx import TensorProto, helper, numpy_helper
 
 from microduck_tpu.config import ExportConfig
-from microduck_tpu.rl.networks import Actor
+from microduck_tpu.envs.layout import ROBOT_METADATA
+
+if TYPE_CHECKING:
+    import torch
+
+    from microduck_tpu.rl.networks import Actor
 
 
 def build_actor_onnx(
@@ -178,20 +184,57 @@ def build_manifest_v2(
     commit: str = "",
     dirty: bool = False,
     twist_help: str | None = None,
+    head_help: str | None = None,
+    body_help: str | None = None,
+    eval_metrics: dict[str, Any] | None = None,
+    checkpoint_step: int | None = None,
 ) -> dict[str, Any]:
-    """Construct schema-2 microduck policy manifest.json."""
+    """Construct schema-2 microduck policy manifest.json matching upstream ``publish/manifest.py``.
+
+    Note: the ``"policy"`` dictionary (``file``, ``sha256``, tensor names/dims,
+    ``mouth``, and optional ``layout``) is a non-upstream checksum and integrity
+    extension emitted by this repository. Upstream ``validate_manifest`` ignores
+    unknown top-level keys, while local validation cross-checks ``policy.sha256``
+    against ``policy.onnx``.
+    """
     onnx_bytes = Path(onnx_path).read_bytes()
     sha256 = hashlib.sha256(onnx_bytes).hexdigest()
 
-    command: dict[str, Any] = {"encoding": "constant"}
-    if twist_help is not None:
-        command["twist_help"] = twist_help
+    command: dict[str, Any] = {
+        "encoding": "constant",
+        "idle": [float(v) for v in cfg.idle_twist],
+        "twist": twist_help if twist_help is not None else "unused (zeros)",
+        "head": head_help if head_help is not None else "unused (zeros)",
+        "body": body_help if body_help is not None else "unused (zeros)",
+    }
+    if cfg.obs_dim == 65:
+        command["mouth"] = (
+            "mouth angle [rad from HOME, -0.087 closed .. 0.524 open], last observation column"
+        )
+
+    training: dict[str, Any] = {
+        "task_id": cfg.task_id,
+        "repo": cfg.training_repo,
+        "dirty": bool(dirty),
+        "exported": datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+    }
+    if commit:
+        training["commit"] = commit
+    if checkpoint_step is not None:
+        training["checkpoint"] = int(checkpoint_step)
 
     manifest: dict[str, Any] = {
         "schema_version": 2,
         "model_api": cfg.model_api,
+        "obs_len": cfg.obs_dim,
+        "action_len": cfg.action_dim,
+        "robot": dict(ROBOT_METADATA),
+        "name": cfg.name,
         "kind": cfg.kind,
+        "entry_pose": cfg.entry_pose,
         "description": description,
+        "command": command,
+        "mouth": cfg.mouth,
         "policy": {
             "file": Path(onnx_path).name,
             "sha256": sha256,
@@ -201,22 +244,21 @@ def build_manifest_v2(
             "output_name": cfg.output_name,
             "mouth": cfg.mouth,
         },
-        "command": command,
-        "training": {
-            "repo": cfg.training_repo,
-            "task": cfg.task_id,
-            "commit": commit,
-            "dirty": bool(dirty),
-        },
+        "training": training,
     }
     if cfg.layout is not None:
         manifest["policy"]["layout"] = cfg.layout
     if cfg.kind == "episodic":
-        manifest["duration_s"] = float(cfg.duration_s)
-    elif cfg.slot is not None:
-        manifest["slot"] = cfg.slot
+        manifest["duration_s"] = float(cfg.duration_s)  # type: ignore[arg-type]
+        manifest["chain"] = False
     else:
-        manifest["unwind_s"] = float(cfg.unwind_s)
+        manifest["duration_s"] = None
+        if cfg.unwind_s is not None:
+            manifest["unwind_s"] = float(cfg.unwind_s)
+    if cfg.slot is not None:
+        manifest["slot"] = cfg.slot
+    if eval_metrics:
+        manifest["eval"] = dict(eval_metrics)
     return manifest
 
 
@@ -229,35 +271,66 @@ def export_policy_bundle(
     *,
     description: str = "",
     checkpoint_sha256: str = "",
+    checkpoint_step: int | None = None,
     export_commit: str = "",
     export_dirty: bool = False,
     twist_help: str | None = None,
-) -> tuple[Path, Path]:
-    """Export and validate policy.onnx + manifest.json into out_dir (never emits .pt files)."""
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    onnx_file = out_path / "policy.onnx"
-    manifest_file = out_path / "manifest.json"
+    head_help: str | None = None,
+    body_help: str | None = None,
+    eval_metrics: dict[str, Any] | None = None,
+) -> tuple[Path | str, Path | str]:
+    """Export and validate policy.onnx + manifest.json (local dir or gs://; never emits .pt)."""
+    out_str = str(out_dir).rstrip("/")
+    is_gcs = out_str.startswith("gs://")
 
-    model = build_actor_onnx(
-        actor,
-        obs_mean,
-        obs_std,
-        cfg,
-        checkpoint_sha256=checkpoint_sha256,
-        export_commit=export_commit,
-        export_dirty=export_dirty,
-    )
-    onnx.save(model, str(onnx_file))
-    validate_onnx_policy(onnx_file, cfg)
+    def _write_local(target_dir: Path) -> tuple[Path, Path]:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        onnx_file = target_dir / "policy.onnx"
+        manifest_file = target_dir / "manifest.json"
 
-    manifest = build_manifest_v2(
-        cfg,
-        onnx_file,
-        description=description,
-        commit=export_commit,
-        dirty=export_dirty,
-        twist_help=twist_help,
-    )
-    manifest_file.write_text(json.dumps(manifest, indent=2) + "\n")
-    return onnx_file, manifest_file
+        model = build_actor_onnx(
+            actor,
+            obs_mean,
+            obs_std,
+            cfg,
+            checkpoint_sha256=checkpoint_sha256,
+            export_commit=export_commit,
+            export_dirty=export_dirty,
+        )
+        onnx.save(model, str(onnx_file))
+        validate_onnx_policy(onnx_file, cfg)
+
+        manifest = build_manifest_v2(
+            cfg,
+            onnx_file,
+            description=description,
+            commit=export_commit,
+            dirty=export_dirty,
+            twist_help=twist_help,
+            head_help=head_help,
+            body_help=body_help,
+            eval_metrics=eval_metrics,
+            checkpoint_step=checkpoint_step,
+        )
+        manifest_file.write_text(json.dumps(manifest, indent=2) + "\n")
+        return onnx_file, manifest_file
+
+    from microduck_tpu.rl.checkpoint import write_bytes_atomic
+
+    with tempfile.TemporaryDirectory() as tmp:
+        onnx_local, manifest_local = _write_local(Path(tmp))
+        onnx_bytes = onnx_local.read_bytes()
+        manifest_bytes = manifest_local.read_bytes()
+        if is_gcs:
+            onnx_uri = f"{out_str}/policy.onnx"
+            manifest_uri = f"{out_str}/manifest.json"
+            write_bytes_atomic(onnx_uri, onnx_bytes)
+            write_bytes_atomic(manifest_uri, manifest_bytes)
+            return onnx_uri, manifest_uri
+
+        target_dir = Path(out_dir)
+        onnx_dst = target_dir / "policy.onnx"
+        manifest_dst = target_dir / "manifest.json"
+        write_bytes_atomic(onnx_dst, onnx_bytes)
+        write_bytes_atomic(manifest_dst, manifest_bytes)
+        return onnx_dst, manifest_dst

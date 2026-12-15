@@ -11,15 +11,17 @@ import subprocess
 import tempfile
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
-
-import torch
-import torch.distributed as dist
+from typing import TYPE_CHECKING, Any
 
 from microduck_tpu.config import BridgeConfig, EnvConfig, PPOConfig
 
+if TYPE_CHECKING:
+    import torch
+    import torch.distributed as dist
+
 CHECKPOINT_VERSION = 1
 LATEST_POINTER_NAME = "latest.json"
+_GCLOUD_TIMEOUT_S = 300.0
 
 
 def _is_gcs_uri(path: str | Path) -> bool:
@@ -41,11 +43,18 @@ def _join_uri(base: str | Path, name: str) -> str:
     return f"{base_str}/{name}"
 
 
+def _parse_gcs_object_uri(uri: str) -> tuple[str, str]:
+    bucket_name, blob_name = _parse_gcs_uri(uri)
+    if not blob_name:
+        raise ValueError(f"Invalid GCS object URI (empty blob name): {uri!r}")
+    return bucket_name, blob_name
+
+
 def _write_bytes_gcs(uri: str, data: bytes) -> None:
+    bucket_name, blob_name = _parse_gcs_object_uri(uri)
     try:
         from google.cloud import storage
 
-        bucket_name, blob_name = _parse_gcs_uri(uri)
         client = storage.Client()
         blob = client.bucket(bucket_name).blob(blob_name)
         blob.upload_from_string(data)
@@ -59,29 +68,31 @@ def _write_bytes_gcs(uri: str, data: bytes) -> None:
         with fsspec.open(uri, "wb") as f:
             f.write(data)
         return
-    except Exception:  # noqa: BLE001
+    except ImportError:
         pass
 
-    with tempfile.NamedTemporaryFile(delete=False) as tmp:
-        tmp.write(data)
-        tmp_path = tmp.name
+    tmp_path: str | None = None
     try:
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp_path = tmp.name
+            tmp.write(data)
         subprocess.run(
             ["gcloud", "storage", "cp", tmp_path, uri],
             check=True,
             capture_output=True,
             text=True,
+            timeout=_GCLOUD_TIMEOUT_S,
         )
     finally:
-        if os.path.exists(tmp_path):
+        if tmp_path is not None and os.path.exists(tmp_path):
             os.unlink(tmp_path)
 
 
 def _read_bytes_gcs(uri: str) -> bytes:
+    bucket_name, blob_name = _parse_gcs_object_uri(uri)
     try:
         from google.cloud import storage
 
-        bucket_name, blob_name = _parse_gcs_uri(uri)
         client = storage.Client()
         blob = client.bucket(bucket_name).blob(blob_name)
         return blob.download_as_bytes()
@@ -93,7 +104,7 @@ def _read_bytes_gcs(uri: str) -> bytes:
 
         with fsspec.open(uri, "rb") as f:
             return f.read()
-    except Exception:  # noqa: BLE001
+    except ImportError:
         pass
 
     with tempfile.NamedTemporaryFile(delete=False) as tmp:
@@ -104,6 +115,7 @@ def _read_bytes_gcs(uri: str) -> bytes:
             check=True,
             capture_output=True,
             text=True,
+            timeout=_GCLOUD_TIMEOUT_S,
         )
         return Path(tmp_path).read_bytes()
     finally:
@@ -112,10 +124,10 @@ def _read_bytes_gcs(uri: str) -> bytes:
 
 
 def _delete_gcs(uri: str) -> None:
+    bucket_name, blob_name = _parse_gcs_object_uri(uri)
     try:
         from google.cloud import storage
 
-        bucket_name, blob_name = _parse_gcs_uri(uri)
         client = storage.Client()
         blob = client.bucket(bucket_name).blob(blob_name)
         if blob.exists():
@@ -131,7 +143,7 @@ def _delete_gcs(uri: str) -> None:
         if fs.exists(path):
             fs.rm(path)
         return
-    except Exception:  # noqa: BLE001
+    except ImportError:
         pass
 
     subprocess.run(
@@ -139,6 +151,7 @@ def _delete_gcs(uri: str) -> None:
         check=False,
         capture_output=True,
         text=True,
+        timeout=_GCLOUD_TIMEOUT_S,
     )
 
 
@@ -148,12 +161,24 @@ def _write_bytes_atomic(uri: str | Path, data: bytes) -> None:
         return
     dst = Path(uri)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, dst)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dst.parent,
+            prefix=f".{dst.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dst)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            Path(tmp_path).unlink(missing_ok=True)
 
 
 def _read_bytes(uri: str | Path) -> bytes:
@@ -162,7 +187,14 @@ def _read_bytes(uri: str | Path) -> bytes:
     return Path(uri).read_bytes()
 
 
+def write_bytes_atomic(uri: str | Path, data: bytes) -> None:
+    """Atomically write bytes to a local path or upload to a ``gs://`` URI."""
+    _write_bytes_atomic(uri, data)
+
+
 def _to_cpu_tree(obj: Any) -> Any:
+    import torch
+
     if isinstance(obj, torch.Tensor):
         return obj.detach().cpu().clone()
     if isinstance(obj, dict):
@@ -192,6 +224,9 @@ def save_checkpoint(
     ddp_group: dist.ProcessGroup | None = None,
 ) -> str:
     """Rank-0 atomic checkpoint save (local FS or gs://) followed by DDP barrier."""
+    import torch
+    import torch.distributed as dist
+
     ckpt_name = f"ckpt_{int(global_step):012d}.pt"
     ckpt_uri = _join_uri(checkpoint_dir, ckpt_name)
     latest_uri = _join_uri(checkpoint_dir, LATEST_POINTER_NAME)
@@ -248,8 +283,44 @@ def resolve_latest_checkpoint(checkpoint_dir: str | Path) -> str | None:
     return _join_uri(checkpoint_dir, ckpt_name)
 
 
+def _is_not_found_error(exc: Exception) -> bool:
+    if isinstance(exc, FileNotFoundError):
+        return True
+    if isinstance(exc, subprocess.CalledProcessError):
+        err = (
+            exc.stderr.decode("utf-8", errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        ).lower()
+        return "not found" in err or "matched no objects" in err or "nosuchkey" in err
+    try:
+        from google.api_core.exceptions import NotFound
+
+        if isinstance(exc, NotFound):
+            return True
+    except ImportError:
+        pass
+    return False
+
+
+def read_latest_checkpoint_sha256(checkpoint_dir: str | Path) -> str | None:
+    """Read the committed checkpoint SHA-256 from ``latest.json`` (returns None if absent)."""
+    latest_uri = _join_uri(checkpoint_dir, LATEST_POINTER_NAME)
+    try:
+        raw = _read_bytes(latest_uri)
+    except Exception as exc:
+        if _is_not_found_error(exc):
+            return None
+        raise
+    meta = json.loads(raw.decode("utf-8"))
+    sha = meta.get("sha256")
+    return sha if isinstance(sha, str) and sha else None
+
+
 def load_checkpoint(path_or_dir: str | Path) -> tuple[dict[str, Any], str]:
     """Load checkpoint payload (from explicit .pt path or directory via latest.json) + sha256."""
+    import torch
+
     target = str(path_or_dir)
     if not target.endswith(".pt"):
         resolved = resolve_latest_checkpoint(target)
@@ -261,9 +332,8 @@ def load_checkpoint(path_or_dir: str | Path) -> tuple[dict[str, Any], str]:
     sha256 = hashlib.sha256(raw).hexdigest()
     payload = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False)
     if not isinstance(payload, dict) or payload.get("version") != CHECKPOINT_VERSION:
-        raise ValueError(
-            f"Unsupported checkpoint format at {target!r}: version={payload.get('version')!r}"
-        )
+        got = payload.get("version") if isinstance(payload, dict) else type(payload).__name__
+        raise ValueError(f"Unsupported checkpoint format at {target!r}: version={got!r}")
     return payload, sha256
 
 
@@ -310,6 +380,9 @@ class GracefulStopSignal:
         ddp_group: dist.ProcessGroup | None = None,
     ) -> bool:
         """All-reduce local stop flag across DDP ranks so every rank exits at the same step."""
+        import torch
+        import torch.distributed as dist
+
         is_dist = ddp_group is not None or (dist.is_available() and dist.is_initialized())
         if not is_dist:
             return self._requested

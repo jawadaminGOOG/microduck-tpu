@@ -15,6 +15,7 @@ Launch examples:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -29,13 +30,15 @@ import numpy as np
 def _git_metadata() -> tuple[str, bool]:
     try:
         commit = (
-            subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL)
+            subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, timeout=10
+            )
             .decode()
             .strip()
         )
         dirty = bool(
             subprocess.check_output(
-                ["git", "status", "--porcelain"], stderr=subprocess.DEVNULL
+                ["git", "status", "--porcelain"], stderr=subprocess.DEVNULL, timeout=10
             )
             .decode()
             .strip()
@@ -43,6 +46,116 @@ def _git_metadata() -> tuple[str, bool]:
         return commit, dirty
     except Exception:  # noqa: BLE001
         return "", False
+
+
+def _compute_env_cache_digest(assets_dir: str | None) -> str:
+    """Short SHA-256 over resolved assets (path, XMLs, SOURCE.json) and envs/bridge/factory sources."""
+    import microduck_tpu
+
+    h = hashlib.sha256()
+    env_assets = os.environ.get("MICRODUCK_ASSETS_DIR", "")
+    raw_assets = assets_dir if (assets_dir and assets_dir.strip()) else env_assets
+    try:
+        from microduck_tpu.envs.prod_model import resolve_assets_dir
+
+        resolved_assets = str(resolve_assets_dir(assets_dir).resolve())
+    except FileNotFoundError:
+        resolved_assets = str(Path(raw_assets).resolve()) if raw_assets else ""
+    h.update(f"assets_dir={resolved_assets}\n".encode())
+    h.update(f"MICRODUCK_ASSETS_DIR={env_assets}\n".encode())
+
+    if resolved_assets:
+        assets_path = Path(resolved_assets)
+        if assets_path.is_dir():
+            xml_files = sorted(
+                (p for p in assets_path.rglob("*.xml") if p.is_file()),
+                key=lambda x: x.relative_to(assets_path).as_posix(),
+            )
+            for p in xml_files:
+                rel = p.relative_to(assets_path).as_posix()
+                h.update(f"asset:{rel}\0".encode())
+                h.update(p.read_bytes())
+                h.update(b"\0")
+            for label, src_json in (
+                ("SOURCE.json", assets_path / "SOURCE.json"),
+                ("../../SOURCE.json", assets_path.parent.parent / "SOURCE.json"),
+            ):
+                if src_json.is_file():
+                    h.update(f"meta:{label}\0".encode())
+                    h.update(src_json.read_bytes())
+                    h.update(b"\0")
+
+    pkg_root = Path(microduck_tpu.__file__).resolve().parent
+    files: list[Path] = []
+    for sub in ("envs", "bridge", "factory"):
+        sub_dir = pkg_root / sub
+        if sub_dir.is_dir():
+            for p in sub_dir.rglob("*"):
+                if p.is_file() and p.suffix in (".py", ".json"):
+                    files.append(p)
+    for p in sorted(files, key=lambda x: x.relative_to(pkg_root).as_posix()):
+        rel = p.relative_to(pkg_root).as_posix()
+        h.update(f"file:{rel}\0".encode())
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()[:12]
+
+
+def _is_same_or_nested(child: str, parent: str) -> bool:
+    if child == parent or child.startswith(f"{parent}/"):
+        return True
+    if not child.startswith("gs://") and not parent.startswith("gs://"):
+        return Path(child).resolve().is_relative_to(Path(parent).resolve())
+    return False
+
+
+def _resolve_output_dirs(
+    checkpoint_dir: str,
+    export_dir: str,
+    milestone_dir: str,
+) -> tuple[str, str, str]:
+    """Validate checkpoint/export/milestone directories and default milestones to a sibling dir."""
+    ckpt_root = checkpoint_dir.rstrip("/")
+    export_root = export_dir.rstrip("/")
+    milestone_root = milestone_dir.rstrip("/")
+
+    if export_root and ckpt_root and _is_same_or_nested(ckpt_root, export_root):
+        raise ValueError(
+            f"--checkpoint-dir ({checkpoint_dir!r}) and --export-dir ({export_dir!r}) must be "
+            "distinct and --checkpoint-dir must not be nested inside --export-dir; "
+            "never mix .pt checkpoints into an ONNX policy bundle directory."
+        )
+
+    if not milestone_root and export_root:
+        if export_root.startswith("gs://") and "/" not in export_root[5:]:
+            raise ValueError(
+                f"Cannot derive default --milestone-dir from GCS bucket root {export_dir!r}; "
+                "use a non-root prefix or pass --milestone-dir explicitly."
+            )
+        milestone_root = f"{export_root}_milestones"
+
+    if export_root and milestone_root and _is_same_or_nested(milestone_root, export_root):
+        raise ValueError(
+            f"--milestone-dir ({milestone_dir!r}) must not equal or be nested inside "
+            f"--export-dir ({export_dir!r}); a policy bundle may contain only one .onnx."
+        )
+
+    return ckpt_root, export_root, milestone_root
+
+
+def _compute_target_iters(
+    iteration: int,
+    global_step: int,
+    steps_per_iter: int,
+    *,
+    total_steps: int,
+    max_iters: int,
+) -> int:
+    """Compute target iteration count, handling cross-topology resume via remaining steps."""
+    if total_steps > 0:
+        remaining = max(0, total_steps - global_step)
+        return iteration + (remaining + steps_per_iter - 1) // steps_per_iter
+    return iteration + max_iters
 
 
 def _prepare_tier3_cache_before_torch_import() -> bool:
@@ -165,25 +278,33 @@ def _build_rollout_runner(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    from microduck_tpu.envs.registry import SUPPORTED_TASKS
+
     parser = argparse.ArgumentParser(description="Train Microduck policy via TorchTPU asymmetric PPO.")
     parser.add_argument("--device", choices=["tpu", "cpu"], default="tpu")
-    parser.add_argument("--task", default="velocity")
+    parser.add_argument("--task", choices=SUPPORTED_TASKS, default="velocity")
     parser.add_argument("--variant", default="walk")
     parser.add_argument("--num-envs", type=int, default=512, help="Per-core parallel environments.")
     parser.add_argument("--episode-length", type=int, default=1000)
     parser.add_argument("--unroll-length", type=int, default=24)
     parser.add_argument("--jax-precision", choices=["default", "high", "highest"], default="highest")
     parser.add_argument("--mjx-jacobian", choices=["sparse", "dense", "auto"], default="sparse")
+    parser.add_argument("--collision-mode", choices=["primitive", "mesh"], default="primitive")
+    parser.add_argument("--assets-dir", type=str, default=None, help="Override Dec-2026 robot/microduck dir.")
+    parser.add_argument("--trick-spec", type=str, default=None, help="JSON TrickSpec path for declarative_trick.")
     parser.add_argument("--nominal", action="store_true")
     parser.add_argument("--seed", type=int, default=0)
 
     # Training horizon
     parser.add_argument("--total-steps", type=int, default=0, help="Global env steps (0 = use --max-iters).")
     parser.add_argument("--max-iters", type=int, default=20, help="Max PPO iterations when --total-steps=0.")
+    parser.add_argument("--max-wall-s", type=float, default=0.0, help="Graceful stop after N seconds (0 = unlimited).")
 
     # PPO hyperparameters
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--desired-kl", type=float, default=0.01)
+    parser.add_argument("--entropy-cost", type=float, default=0.01)
+    parser.add_argument("--init-noise-std", type=float, default=1.0)
     parser.add_argument("--updates-per-batch", type=int, default=5)
     parser.add_argument("--num-minibatches", type=int, default=4)
     parser.add_argument("--no-compile", action="store_true", help="Disable torch.compile for debugging.")
@@ -193,51 +314,172 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resume", type=str, default="auto", help="'auto', 'none', or explicit .pt path.")
     parser.add_argument("--checkpoint-interval-s", type=float, default=600.0)
     parser.add_argument("--checkpoint-every-iters", type=int, default=0)
-    parser.add_argument("--export-dir", type=str, default="")
+    parser.add_argument("--export-dir", type=str, default="", help="Local dir or gs:// URI for final ONNX bundle.")
+    parser.add_argument(
+        "--milestone-dir",
+        type=str,
+        default="",
+        help="Local dir or gs:// URI for milestone ONNX exports (default: <export-dir>_milestones).",
+    )
+    parser.add_argument(
+        "--export-every-iters",
+        type=int,
+        default=0,
+        help="Save milestone ONNX under <milestone-dir>/iter_XXXXXX (never inside --export-dir).",
+    )
+    parser.add_argument("--export-name", type=str, default="", help="Optional manifest policy name override.")
+    parser.add_argument("--save-metrics-json", type=str, default="", help="Optional local or gs:// path for training history JSON.")
     parser.add_argument("--log-every", type=int, default=1)
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
+    run_start_time = time.monotonic()
     args = parse_args(argv)
 
     from microduck_tpu.config import (
+        JAX_TO_TORCH_PRECISION,
         BridgeConfig,
         EnvConfig,
-        ExportConfig,
-        JAX_TO_TORCH_PRECISION,
         PPOConfig,
         assert_jax_cpu_backend,
     )
+    from microduck_tpu.envs.registry import default_export_metadata
 
+    # Fail-fast CLI and config validation BEFORE initializing TPU/distributed state.
+    if args.log_every < 1:
+        raise ValueError(f"--log-every must be >= 1, got {args.log_every}.")
+    if args.total_steps < 0 or args.max_iters < 0:
+        raise ValueError("--total-steps and --max-iters must be non-negative.")
+    if args.export_every_iters < 0 or args.checkpoint_every_iters < 0:
+        raise ValueError("--export-every-iters and --checkpoint-every-iters must be non-negative.")
+    if args.export_name and (
+        "/" in args.export_name or args.export_name != args.export_name.strip()
+    ):
+        raise ValueError(f"--export-name must be a bare word without '/', got {args.export_name!r}.")
+
+    ckpt_root, export_root, milestone_root = _resolve_output_dirs(
+        args.checkpoint_dir, args.export_dir, args.milestone_dir
+    )
+    # Legacy stock microdux 'velocity' always uses unmodified mesh collisions.
+    effective_collision_mode = "mesh" if args.task == "velocity" else args.collision_mode
+
+    trick_hash = ""
+    if args.trick_spec:
+        trick_hash = hashlib.sha256(Path(args.trick_spec).read_bytes()).hexdigest()[:12]
+
+    env_world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if env_world_size < 1:
+        raise ValueError(f"WORLD_SIZE must be >= 1, got {env_world_size}.")
+    torch_prec = JAX_TO_TORCH_PRECISION[args.jax_precision]
+
+    env_cfg = EnvConfig(
+        task=args.task,
+        variant=args.variant,
+        num_envs=args.num_envs,
+        global_num_envs=args.num_envs * env_world_size,
+        episode_length=args.episode_length,
+        nominal=args.nominal,
+        mjx_jacobian=args.mjx_jacobian,
+        collision_mode=effective_collision_mode,
+        assets_dir=args.assets_dir,
+        trick_spec_path=args.trick_spec,
+    )
+    bridge_cfg = BridgeConfig(
+        unroll_length=args.unroll_length,
+        jax_matmul_precision=args.jax_precision,
+        torch_matmul_precision=torch_prec,
+    )
+    ppo_cfg = PPOConfig(
+        learning_rate=args.lr,
+        desired_kl=args.desired_kl,
+        entropy_cost=args.entropy_cost,
+        init_noise_std=args.init_noise_std,
+        updates_per_batch=args.updates_per_batch,
+        num_minibatches=args.num_minibatches,
+    )
     if args.device == "tpu":
-        # Must check BEFORE importing jax, microdux, or torch.
+        # Must check BEFORE importing jax, microdux, or torch (or any submodule that might).
         assert_jax_cpu_backend(check_env_only=True)
-        _prepare_tier3_cache_before_torch_import()
     else:
         os.environ.setdefault("JAX_PLATFORMS", "cpu")
+
+    # Also validates declarative_trick's JSON TrickSpec before process-group init.
+    export_defaults = default_export_metadata(env_cfg)
+
+    if args.device == "tpu":
+        _prepare_tier3_cache_before_torch_import()
 
     import jax
     import torch
     import torch.distributed as dist
 
-    torch_prec = JAX_TO_TORCH_PRECISION[args.jax_precision]
     jax.config.update("jax_default_matmul_precision", args.jax_precision)
     torch.set_float32_matmul_precision(torch_prec)
     if args.device == "tpu":
         assert_jax_cpu_backend(check_env_only=False)
 
     # Distributed initialization (auto-detected via WORLD_SIZE > 1 from torchrun).
-    env_world_size = int(os.environ.get("WORLD_SIZE", "1"))
     is_distributed = env_world_size > 1
     if is_distributed:
         backend = "tpu_dist" if args.device == "tpu" else "gloo"
         dist.init_process_group(backend=backend)
-        rank = dist.get_rank()
-        world_size = dist.get_world_size()
-    else:
-        rank = 0
-        world_size = 1
+    try:
+        rank = dist.get_rank() if is_distributed else 0
+        world_size = dist.get_world_size() if is_distributed else 1
+        if world_size != env_world_size:
+            env_cfg = EnvConfig(
+                task=args.task,
+                variant=args.variant,
+                num_envs=args.num_envs,
+                global_num_envs=args.num_envs * world_size,
+                episode_length=args.episode_length,
+                nominal=args.nominal,
+                mjx_jacobian=args.mjx_jacobian,
+                collision_mode=effective_collision_mode,
+                assets_dir=args.assets_dir,
+                trick_spec_path=args.trick_spec,
+            )
+        return _run_training(
+            args,
+            env_cfg=env_cfg,
+            bridge_cfg=bridge_cfg,
+            ppo_cfg=ppo_cfg,
+            export_defaults=export_defaults,
+            ckpt_root=ckpt_root,
+            export_root=export_root,
+            milestone_root=milestone_root,
+            trick_hash=trick_hash,
+            rank=rank,
+            world_size=world_size,
+            is_distributed=is_distributed,
+            run_start_time=run_start_time,
+        )
+    finally:
+        if is_distributed and dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _run_training(
+    args: argparse.Namespace,
+    *,
+    env_cfg: Any,
+    bridge_cfg: Any,
+    ppo_cfg: Any,
+    export_defaults: Any,
+    ckpt_root: str,
+    export_root: str,
+    milestone_root: str,
+    trick_hash: str,
+    rank: int,
+    world_size: int,
+    is_distributed: bool,
+    run_start_time: float,
+) -> dict[str, Any]:
+    import torch
+    import torch.distributed as dist
+
+    from microduck_tpu.config import ExportConfig
 
     device = torch.device("tpu" if args.device == "tpu" else "cpu")
     torch.manual_seed(args.seed + rank)
@@ -248,51 +490,34 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         # can reuse a pickled 1-device TorchTpuCompiledExecutable under an 8-core tpu_dist runtime.
         topo = os.environ.get("TORCH_TPU_TOPOLOGY", "")
         vis = os.environ.get("TPU_VISIBLE_DEVICES", "") if world_size == 1 else ""
+        src_hash = _compute_env_cache_digest(args.assets_dir)
         cache_tag = (
             f"mduck_ws={world_size}_topo={topo}_vis={vis}"
-            f"_task={args.task}_var={args.variant}_nom={int(args.nominal)}"
-            f"_ep={args.episode_length}_u={args.unroll_length}"
-            f"_jac={args.mjx_jacobian}_jprec={args.jax_precision}"
+            f"_task={args.task}_var={args.variant}_col={env_cfg.collision_mode}_nom={int(args.nominal)}"
+            f"_n={args.num_envs}_ep={args.episode_length}_u={args.unroll_length}"
+            f"_jac={args.mjx_jacobian}_jprec={args.jax_precision}_ts={trick_hash}_src={src_hash}"
         )
         if hasattr(torch.compiler, "config") and hasattr(torch.compiler.config, "cache_key_tag"):
             existing = str(torch.compiler.config.cache_key_tag or "")
             torch.compiler.config.cache_key_tag = f"{existing}:{cache_tag}" if existing else cache_tag
 
-    from microduck_tpu.bridge.fused_rollout import build_bridge_spec, create_microdux_env
+    from microduck_tpu.bridge.fused_rollout import build_bridge_spec
     from microduck_tpu.bridge.reset_wrapper import RolloutResetWrapper, make_legacy_rngs
+    from microduck_tpu.envs.registry import create_env
     from microduck_tpu.export.onnx_bundle import export_policy_bundle
     from microduck_tpu.rl.checkpoint import (
         GracefulStopSignal,
         load_checkpoint,
+        read_latest_checkpoint_sha256,
         resolve_latest_checkpoint,
         save_checkpoint,
+        write_bytes_atomic,
     )
     from microduck_tpu.rl.networks import ActorCritic
     from microduck_tpu.rl.normalizer import RunningNormalizer
     from microduck_tpu.rl.ppo import PPOTrainer
 
-    env_cfg = EnvConfig(
-        task=args.task,
-        variant=args.variant,
-        num_envs=args.num_envs,
-        global_num_envs=args.num_envs * world_size,
-        episode_length=args.episode_length,
-        nominal=args.nominal,
-        mjx_jacobian=args.mjx_jacobian,
-    )
-    bridge_cfg = BridgeConfig(
-        unroll_length=args.unroll_length,
-        jax_matmul_precision=args.jax_precision,
-        torch_matmul_precision=torch_prec,
-    )
-    ppo_cfg = PPOConfig(
-        learning_rate=args.lr,
-        desired_kl=args.desired_kl,
-        updates_per_batch=args.updates_per_batch,
-        num_minibatches=args.num_minibatches,
-    )
-
-    env = create_microdux_env(env_cfg)
+    env = create_env(env_cfg)
     wrapper = RolloutResetWrapper(
         env,
         num_envs=env_cfg.num_envs,
@@ -340,7 +565,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         trainer.load_state_dict(payload["trainer"])
         global_step = int(payload["global_step"])
         iteration = int(payload["iteration"])
-        curriculum_elapsed = int(payload["curriculum_elapsed"])
+        # Derive per-core PRESERVE counter so `elapsed * num_envs == global_step` across any world_size.
+        curriculum_elapsed = min(global_step // env_cfg.num_envs, wrapper.max_elapsed)
         resumed_from = resume_target
         if rank == 0:
             print(
@@ -376,7 +602,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             f"[train] ready: device={device} world_size={world_size} "
             f"local_envs={env_cfg.num_envs} global_envs={env_cfg.resolved_global_num_envs} "
             f"obs={spec.obs_dim} priv={spec.priv_dim} act={spec.action_dim} "
-            f"jac={env_cfg.mjx_jacobian} prec={args.jax_precision} reset_s={reset_s:.2f}s",
+            f"col={env_cfg.collision_mode} jac={env_cfg.mjx_jacobian} "
+            f"prec={args.jax_precision} reset_s={reset_s:.2f}s",
             flush=True,
         )
 
@@ -384,17 +611,52 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     stop_signal.install()
 
     steps_per_iter = bridge_cfg.unroll_length * env_cfg.resolved_global_num_envs
-    target_iters = (
-        max(1, (args.total_steps + steps_per_iter - 1) // steps_per_iter)
-        if args.total_steps > 0
-        else iteration + args.max_iters
+    target_iters = _compute_target_iters(
+        iteration,
+        global_step,
+        steps_per_iter,
+        total_steps=args.total_steps,
+        max_iters=args.max_iters,
     )
 
     last_ckpt_time = time.monotonic()
     last_ckpt_uri: str | None = None
     stopped_by_signal = False
+    stopped_by_wall = False
     iter_times: list[float] = []
+    history: list[dict[str, Any]] = []
     last_metrics = None
+    commit, dirty = _git_metadata()
+
+    def _make_export_cfg() -> ExportConfig:
+        return ExportConfig(
+            obs_dim=spec.obs_dim,
+            action_dim=spec.action_dim,
+            layout="mouth-v1" if (spec.obs_dim, spec.action_dim) == (65, 15) else None,
+            task_id=export_defaults.task_id,
+            kind=export_defaults.kind,
+            slot=export_defaults.slot,
+            duration_s=export_defaults.duration_s,
+            unwind_s=export_defaults.unwind_s,
+            name=args.export_name or export_defaults.name,
+        )
+
+    def _export_snapshot(dest_dir: str, *, ckpt_sha: str = "") -> str:
+        onnx_path, _ = export_policy_bundle(
+            trainer.model.actor,
+            trainer.obs_norm.mean,
+            trainer.obs_norm.std,
+            _make_export_cfg(),
+            dest_dir,
+            description=export_defaults.description,
+            checkpoint_sha256=ckpt_sha,
+            checkpoint_step=global_step,
+            export_commit=commit,
+            export_dirty=dirty,
+            twist_help=export_defaults.twist_help,
+            head_help=export_defaults.head_help,
+        )
+        return str(onnx_path)
 
     try:
         while iteration < target_iters:
@@ -414,23 +676,55 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             iter_times.append(dt)
             iteration += 1
             global_step += steps_per_iter
-            curriculum_elapsed = global_step // env_cfg.resolved_global_num_envs
+            # Matches RolloutResetWrapper, which advances PRESERVE by world_size per step so
+            # `elapsed * env_cfg.num_envs == global_step` (clamped to avoid int32 overflow).
+            curriculum_elapsed = min(global_step // env_cfg.num_envs, wrapper.max_elapsed)
             last_metrics = metrics
 
-            if rank == 0 and (iteration % args.log_every == 0 or iteration == target_iters):
+            if rank == 0 and (iteration % args.log_every == 0 or iteration == target_iters or iteration == 1):
                 hbm_str = ""
+                hbm_mb = 0.0
                 if device.type == "tpu":
                     hbm_mb = torch.accelerator.memory_allocated() / (1024**2)
                     hbm_str = f" hbm={hbm_mb:.1f}MiB"
+                sps = steps_per_iter / dt
+                history.append(
+                    {
+                        "iter": iteration,
+                        "global_step": global_step,
+                        "dt_s": round(dt, 4),
+                        "sps": round(sps, 1),
+                        "mean_reward": round(metrics.mean_reward, 6),
+                        "done_fraction": round(metrics.done_fraction, 5),
+                        "truncation_fraction": round(metrics.truncation_fraction, 5),
+                        "loss": round(metrics.loss, 5),
+                        "entropy": round(metrics.entropy, 4),
+                        "approx_kl": round(metrics.approx_kl, 6),
+                        "epoch0_kl": metrics.epoch0_kl,
+                        "lr": metrics.learning_rate,
+                        "grad_norm": round(metrics.grad_norm, 4),
+                        "hbm_mib": round(hbm_mb, 1),
+                    }
+                )
                 print(
                     f"[train] iter={iteration}/{target_iters} step={global_step:,} "
-                    f"sps={steps_per_iter / dt:,.1f} dt={dt:.2f}s "
+                    f"sps={sps:,.1f} dt={dt:.2f}s "
                     f"rew={metrics.mean_reward:.4f} done={metrics.done_fraction:.3f} "
-                    f"loss={metrics.loss:.4f} kl={metrics.approx_kl:.5f} "
+                    f"ent={metrics.entropy:.2f} loss={metrics.loss:.4f} kl={metrics.approx_kl:.5f} "
                     f"ep0_kl={metrics.epoch0_kl:.2e} lr={metrics.learning_rate:.2e} "
                     f"gn={metrics.grad_norm:.3f}{hbm_str}",
                     flush=True,
                 )
+
+            if milestone_root and args.export_every_iters > 0 and (
+                iteration == 1 or iteration % args.export_every_iters == 0
+            ):
+                if rank == 0:
+                    ms_dir = f"{milestone_root}/iter_{iteration:06d}"
+                    ms_uri = _export_snapshot(ms_dir)
+                    print(f"[train] exported milestone -> {ms_uri}", flush=True)
+                if is_distributed:
+                    dist.barrier()
 
             # Coordinated SIGTERM check at clean step boundary (zero mid-collective deadlocks).
             if stop_signal.should_stop(device):
@@ -453,6 +747,18 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                         rank=rank,
                     )
                 break
+
+            # Coordinated wall-clock budget check (prevents hard Kueue timeout mid-step).
+            if args.max_wall_s > 0:
+                wall_hit = rank == 0 and (time.monotonic() - run_start_time) >= args.max_wall_s
+                wflag = torch.tensor([1 if wall_hit else 0], dtype=torch.int32, device=device)
+                if is_distributed:
+                    dist.all_reduce(wflag, op=dist.ReduceOp.MAX)
+                if int(wflag.cpu().item()) > 0:
+                    stopped_by_wall = True
+                    if rank == 0:
+                        print(f"[train] max_wall_s={args.max_wall_s:.0f}s reached at iter={iteration}; stopping cleanly.", flush=True)
+                    break
 
             # Periodic atomic checkpoint (rank 0 writes, all ranks sync on wall-clock/iter condition).
             need_ckpt = False
@@ -506,31 +812,20 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 rank=rank,
             )
 
-        # Optional rank-0 ONNX + manifest-v2 bundle export.
+        # Optional rank-0 ONNX + manifest-v2 bundle export (local or gs://).
         exported_onnx = ""
-        if args.export_dir and rank == 0:
-            commit, dirty = _git_metadata()
-            ckpt_sha = ""
-            if last_ckpt_uri and not str(last_ckpt_uri).startswith("gs://"):
-                import hashlib
-
-                ckpt_sha = hashlib.sha256(Path(last_ckpt_uri).read_bytes()).hexdigest()
-            export_cfg = ExportConfig(
-                obs_dim=spec.obs_dim,
-                action_dim=spec.action_dim,
-                layout="mouth-v1" if (spec.obs_dim, spec.action_dim) == (65, 15) else None,
-            )
-            onnx_path, _ = export_policy_bundle(
-                trainer.model.actor,
-                trainer.obs_norm.mean,
-                trainer.obs_norm.std,
-                export_cfg,
-                args.export_dir,
-                checkpoint_sha256=ckpt_sha,
-                export_commit=commit,
-                export_dirty=dirty,
-            )
-            exported_onnx = str(onnx_path)
+        if export_root:
+            if rank == 0:
+                ckpt_sha = ""
+                if last_ckpt_uri:
+                    if str(last_ckpt_uri).startswith("gs://"):
+                        ckpt_sha = read_latest_checkpoint_sha256(ckpt_root) or ""
+                    else:
+                        ckpt_sha = hashlib.sha256(Path(last_ckpt_uri).read_bytes()).hexdigest()
+                exported_onnx = _export_snapshot(export_root, ckpt_sha=ckpt_sha)
+                print(f"[train] exported final bundle -> {exported_onnx}", flush=True)
+            if is_distributed:
+                dist.barrier()
 
         steady_times = iter_times[1:] if len(iter_times) > 1 else iter_times
         steady_sps = (
@@ -570,6 +865,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             "last_checkpoint": last_ckpt_uri,
             "exported_onnx": exported_onnx,
             "stopped_by_signal": stopped_by_signal,
+            "stopped_by_wall": stopped_by_wall,
+            "task": env_cfg.task,
+            "variant": env_cfg.variant,
+            "collision_mode": env_cfg.collision_mode,
             "iter0_s": round(iter_times[0], 3) if iter_times else 0.0,
             "steady_iter_s": round(sum(steady_times) / len(steady_times), 3) if steady_times else 0.0,
             "steady_steps_per_s": round(steady_sps, 1),
@@ -579,12 +878,17 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             "ddp_max_param_diff": ddp_max_param_diff,
         }
         if rank == 0:
+            if args.save_metrics_json:
+                write_bytes_atomic(
+                    args.save_metrics_json,
+                    (json.dumps({"summary": result, "history": history}, indent=2) + "\n").encode("utf-8"),
+                )
             print("TRAIN_RESULT_JSON=" + json.dumps(result), flush=True)
+        if is_distributed:
+            dist.barrier()
         return result
     finally:
         stop_signal.uninstall()
-        if is_distributed:
-            dist.destroy_process_group()
 
 
 if __name__ == "__main__":

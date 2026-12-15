@@ -11,6 +11,7 @@ from microduck_tpu.config import (
     PPOConfig,
     assert_jax_cpu_backend,
 )
+from microduck_tpu.envs.layout import MANIFEST_SLOTS
 
 
 def test_env_config_rejects_warp_and_bad_shapes():
@@ -18,13 +19,21 @@ def test_env_config_rejects_warp_and_bad_shapes():
         EnvConfig(impl="warp")
     with pytest.raises(ValueError, match="num_envs"):
         EnvConfig(num_envs=0)
+    with pytest.raises(ValueError, match="episode_length"):
+        EnvConfig(episode_length=0)
     with pytest.raises(ValueError, match="multiple"):
         EnvConfig(num_envs=4096, global_num_envs=5000)
+    with pytest.raises(ValueError, match="multiple"):
+        EnvConfig(num_envs=4096, global_num_envs=2048)
     cfg = EnvConfig(num_envs=4096, global_num_envs=32768)
     assert cfg.world_size == 8
     assert cfg.mjx_jacobian == "sparse"
     with pytest.raises(ValueError, match="mjx_jacobian"):
         EnvConfig(mjx_jacobian="invalid")
+    with pytest.raises(ValueError, match="collision_mode"):
+        EnvConfig(collision_mode="sdf")
+    with pytest.raises(ValueError, match="trick_spec_path"):
+        EnvConfig(task="declarative_trick")
 
 
 def test_bridge_config_precision_mapping_and_op_names():
@@ -36,15 +45,26 @@ def test_bridge_config_precision_mapping_and_op_names():
     )
     assert BridgeConfig().op_name("rollout") == "microduck::rollout_highest_u24"
 
+    with pytest.raises(ValueError, match="unroll_length"):
+        BridgeConfig(unroll_length=0)
+    with pytest.raises(ValueError, match="jax_matmul_precision"):
+        BridgeConfig(jax_matmul_precision="bogus")
+    with pytest.raises(ValueError, match="torch_matmul_precision"):
+        BridgeConfig(torch_matmul_precision="bogus")
     with pytest.raises(ValueError, match="Mismatched matmul precision"):
         BridgeConfig(jax_matmul_precision="highest", torch_matmul_precision="medium")
     with pytest.raises(ValueError, match="op_namespace"):
         BridgeConfig(op_namespace="bad::ns")
+    with pytest.raises(ValueError, match="op_namespace"):
+        BridgeConfig(op_namespace="")
+    with pytest.raises(ValueError, match="base op name"):
+        BridgeConfig().op_name("bad::op")
 
 
 def test_export_config_contract_guards():
     legacy = ExportConfig(obs_dim=61, action_dim=14, layout=None, mouth="robot")
     assert legacy.model_api == 1
+    assert legacy.slot == "walk"
 
     prod = ExportConfig(
         obs_dim=65,
@@ -56,9 +76,38 @@ def test_export_config_contract_guards():
         unwind_s=1.5,
     )
     assert prod.model_api == 3
+    assert prod.slot is None
 
+    # Omitting slot on perpetual held-pose (with unwind_s) or episodic must NOT default to "walk".
+    held = ExportConfig(obs_dim=65, action_dim=15, layout="mouth-v1", kind="perpetual", unwind_s=1.2)
+    assert held.slot is None
+    episodic = ExportConfig(obs_dim=65, action_dim=15, layout="mouth-v1", kind="episodic", duration_s=2.0)
+    assert episodic.slot is None
+    episodic_slot = ExportConfig(
+        obs_dim=65, action_dim=15, layout="mouth-v1", kind="episodic", duration_s=2.0, slot="kick_left"
+    )
+    assert episodic_slot.slot == "kick_left"
+
+    for valid_slot in MANIFEST_SLOTS:
+        assert ExportConfig(obs_dim=65, action_dim=15, layout="mouth-v1", slot=valid_slot).slot == valid_slot
+
+    with pytest.raises(ValueError, match="slot must be one of"):
+        ExportConfig(obs_dim=65, action_dim=15, layout="mouth-v1", slot="not_a_slot")
+    with pytest.raises(ValueError, match="episodic policies must not use slot='walk'"):
+        ExportConfig(
+            obs_dim=65, action_dim=15, layout="mouth-v1", kind="episodic", duration_s=2.0, slot="walk"
+        )
     with pytest.raises(ValueError, match="Unsupported policy contract"):
         ExportConfig(obs_dim=51, action_dim=14)
+    with pytest.raises(ValueError, match="mouth must be"):
+        ExportConfig(obs_dim=65, action_dim=15, layout="mouth-v1", mouth="other")
+    for bad_name in ("", "a/b", " walk", "walk "):
+        with pytest.raises(ValueError, match="bare word"):
+            ExportConfig(obs_dim=61, action_dim=14, name=bad_name)
+    with pytest.raises(ValueError, match="idle_twist"):
+        ExportConfig(obs_dim=61, action_dim=14, idle_twist=(0.0, 0.0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="kind must be"):
+        ExportConfig(obs_dim=61, action_dim=14, kind="scripted")
     with pytest.raises(ValueError, match="forbidden on legacy 61 -> 14"):
         ExportConfig(obs_dim=61, action_dim=14, layout="mouth-v1")
     with pytest.raises(ValueError, match="mouth='policy' is forbidden"):
@@ -67,8 +116,18 @@ def test_export_config_contract_guards():
         ExportConfig(obs_dim=65, action_dim=15, layout=None)
     with pytest.raises(ValueError, match="duration_s"):
         ExportConfig(obs_dim=61, action_dim=14, kind="episodic", duration_s=None)
+    for bad_dur in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="duration_s"):
+            ExportConfig(obs_dim=61, action_dim=14, kind="episodic", duration_s=bad_dur)
+    with pytest.raises(ValueError, match="duration_s"):
+        ExportConfig(obs_dim=61, action_dim=14, kind="perpetual", duration_s=1.0)
     with pytest.raises(ValueError, match="unwind_s"):
         ExportConfig(obs_dim=61, action_dim=14, kind="perpetual", slot=None, unwind_s=None)
+    with pytest.raises(ValueError, match="unwind_s"):
+        ExportConfig(obs_dim=61, action_dim=14, kind="episodic", duration_s=1.0, unwind_s=0.5)
+    for bad_unwind in (0.0, -0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="unwind_s"):
+            ExportConfig(obs_dim=61, action_dim=14, kind="perpetual", slot="walk", unwind_s=bad_unwind)
 
 
 def test_ppo_config_guards():
@@ -77,6 +136,18 @@ def test_ppo_config_guards():
         PPOConfig(obs_norm_eps=0.0)
     with pytest.raises(ValueError):
         PPOConfig(hidden_sizes=())
+    with pytest.raises(ValueError):
+        PPOConfig(hidden_sizes=(64, -1))
+    with pytest.raises(ValueError):
+        PPOConfig(init_noise_std=0.0)
+    with pytest.raises(ValueError):
+        PPOConfig(std_min=-1e-4)
+    with pytest.raises(ValueError):
+        PPOConfig(num_minibatches=0)
+    with pytest.raises(ValueError):
+        PPOConfig(updates_per_batch=0)
+    with pytest.raises(ValueError):
+        PPOConfig(weight_decay=-0.01)
 
 
 def test_assert_jax_cpu_backend_rejects_non_cpu(monkeypatch):

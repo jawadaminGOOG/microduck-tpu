@@ -1,0 +1,18 @@
+# Isolated Python 3.12 CPU validation & showcase environment (no CUDA/TPU required).
+# Matches pinned upstream pollen-robotics/microduck_rl@5cb94ac and Rhoban/bam@7aa9bb8c.
+# Install with:
+#   uv venv --python 3.12 .venv-eval
+#   uv pip install --python .venv-eval/bin/python -r requirements-eval.txt
+#   uv pip install --python .venv-eval/bin/python --no-deps \
+#     "git+https://github.com/Rhoban/bam.git@7aa9bb8c2d6d926fb60972e3de121893a3d7d6ec"
+#   uv pip install --python .venv-eval/bin/python --no-deps -e .
+numpy>=2.0
+scipy>=1.14
+mujoco==3.10.0
+onnx>=1.20.1
+onnxruntime>=1.20.0
+protobuf>=4.0,<7.0
+pillow>=10.0
+huggingface_hub>=0.27.0
+colorama>=0.4.6
+pytest>=8.0
