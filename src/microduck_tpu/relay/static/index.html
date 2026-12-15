@@ -128,7 +128,10 @@
 
       <!-- Compact live overlay badge (shown only on E-STOP latch or fault/connection warning) -->
       <div class="stage-alert is-hidden" id="stage-alert" role="alert">
-        <div class="stage-alert-text" id="stage-alert-text"></div>
+        <div class="stage-alert-head">
+          <div class="stage-alert-text" id="stage-alert-text"></div>
+          <button type="button" class="btn-alert-dismiss" id="btn-alert-dismiss" aria-label="Dismiss notice">×</button>
+        </div>
         <div class="estop-reset-row is-hidden" id="estop-reset-row">
           <input type="text" id="estop-operator" class="estop-op-input" placeholder="Operator name" maxlength="64" autocomplete="off">
           <button type="button" class="btn-outline btn-sm" id="btn-clear-estop">Clear E-STOP</button>

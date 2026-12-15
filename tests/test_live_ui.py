@@ -625,10 +625,16 @@ def test_live_ui_http_ws_safety_and_security(tmp_path: Path) -> None:
                 aerr = await _recv_until(ws, lambda m: m.get("type") == "error")
                 assert "even" in aerr["message"]
 
-                # Obstacle toggle
+                # Obstacle toggle + duck-relative placement + camera preset
                 await ws.send_json({"op": "set_obstacle", "enabled": False})
                 oack = await _recv_until(ws, lambda m: m.get("type") == "ack" and m["op"] == "set_obstacle")
                 assert oack["enabled"] is False and oack["x_m"] is None
+                await ws.send_json({"op": "set_obstacle", "enabled": True, "x_m": 0.65, "relative": True})
+                rack_obs = await _recv_until(ws, lambda m: m.get("type") == "ack" and m["op"] == "set_obstacle")
+                assert rack_obs["enabled"] is True and rack_obs["rel_m"] == pytest.approx(0.65)
+                await ws.send_json({"op": "set_camera", "mode": "front"})
+                cack = await _recv_until(ws, lambda m: m.get("type") == "ack" and m["op"] == "set_camera")
+                assert cack["mode"] == "front"
 
                 # Client heartbeat expiry clears lease
                 await ws.send_json({"op": "set_backend", "backend": "local_intent"})

@@ -28,6 +28,7 @@ const ui = {
   camBtns: Array.from(document.querySelectorAll('.cam-btn')),
   stageAlert: $('stage-alert'),
   stageAlertText: $('stage-alert-text'),
+  btnAlertDismiss: $('btn-alert-dismiss'),
   estopResetRow: $('estop-reset-row'),
   estopOperator: $('estop-operator'),
   btnClearEstop: $('btn-clear-estop'),
@@ -96,6 +97,7 @@ const appState = {
   audioChunks: [],
   audioSampleRate: 16000,
   stageRafStarted: false,
+  alertKind: null,
 };
 
 function syncSliderFill(val) {
@@ -122,13 +124,26 @@ function sendWs(payload) {
   return false;
 }
 
-function showAlert(text, { estop = false } = {}) {
+function fmtClockTs(ts) {
+  if (typeof ts !== 'number' || !Number.isFinite(ts)) return '';
+  const d = new Date(ts * 1000);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+function showAlert(text, { estop = false, kind = 'info' } = {}) {
+  appState.alertKind = estop ? 'estop' : kind;
   ui.stageAlertText.textContent = text;
   ui.stageAlert.classList.remove('is-hidden');
   ui.estopResetRow.classList.toggle('is-hidden', !estop);
+  if (ui.btnAlertDismiss) ui.btnAlertDismiss.classList.toggle('is-hidden', estop);
 }
 
-function hideAlert() {
+function hideAlert(onlyKind = null) {
+  if (onlyKind && appState.alertKind !== onlyKind) return;
+  appState.alertKind = null;
   ui.stageAlert.classList.add('is-hidden');
   ui.estopResetRow.classList.add('is-hidden');
 }
@@ -235,7 +250,7 @@ function updateTofGrid(tof, minMm, band) {
 
 function renderAudit() {
   ui.auditCompact.replaceChildren();
-  const recent = appState.audit.slice(-3);
+  const recent = appState.audit.slice(-3).reverse();
   for (const item of recent) {
     const li = document.createElement('li');
     li.className = `lvl-${item.level || 'info'}`;
@@ -248,7 +263,14 @@ function renderAudit() {
     const item = appState.audit[i];
     const li = document.createElement('li');
     li.className = `lvl-${item.level || 'info'}`;
-    li.textContent = item.message;
+    const tsStr = fmtClockTs(item.ts);
+    if (tsStr) {
+      const span = document.createElement('span');
+      span.className = 'audit-ts';
+      span.textContent = tsStr;
+      li.appendChild(span);
+    }
+    li.appendChild(document.createTextNode(item.message));
     ui.auditFull.appendChild(li);
   }
 }
@@ -614,7 +636,7 @@ class MicroduckStage3D {
         st.xquat[i * 4],
       );
     }
-    // Track trunk_base (body 1) XY & yaw on floor
+    // Track trunk_base (body 1) XY & yaw on floor with subtle deadband so idle micro-jitter never slides rulers
     if (n > 1) {
       const tx = st.xpos[3];
       const ty = st.xpos[4];
@@ -623,50 +645,62 @@ class MicroduckStage3D {
       const q = new THREE.Quaternion(st.xquat[5], st.xquat[6], st.xquat[7], st.xquat[4]);
       const fwd = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
       this.trunkYaw = Math.atan2(fwd.y, fwd.x);
-      this.robotTrackGroup.position.set(tx, ty, 0);
-      this.robotTrackGroup.rotation.z = this.trunkYaw;
+      const curPos = this.robotTrackGroup.position;
+      if (Math.hypot(tx - curPos.x, ty - curPos.y) > 0.003) {
+        curPos.set(tx, ty, 0);
+      }
+      const dYaw = Math.atan2(
+        Math.sin(this.trunkYaw - this.robotTrackGroup.rotation.z),
+        Math.cos(this.trunkYaw - this.robotTrackGroup.rotation.z),
+      );
+      if (Math.abs(dYaw) > 0.015) {
+        this.robotTrackGroup.rotation.z = this.trunkYaw;
+      }
     }
 
     // Sync obstacle block and live clearance dimension line
     const obsX = st.obstacle_x_m;
+    const obsY = typeof st.obstacle_y_m === 'number' ? st.obstacle_y_m : 0;
     if (this.obstacleMesh) {
       if (typeof obsX === 'number') {
         const [hx, , hz] = this.obstacleHalf;
         this.obstacleMesh.visible = true;
-        this.obstacleMesh.position.set(obsX, 0, hz);
+        this.obstacleMesh.position.set(obsX, obsY, hz);
         const tofX = Array.isArray(st.tof_origin) ? st.tof_origin[0] : this.trunkPos.x + 0.04;
         const tofY = Array.isArray(st.tof_origin) ? st.tof_origin[1] : this.trunkPos.y;
-        const frontX = obsX - hx;
-        if (frontX > tofX + 0.02) {
-          const dx = frontX - tofX;
-          const dy = -tofY;
-          const dist = Math.hypot(dx, dy) || 1;
-          const ux = dx / dist;
-          const uy = dy / dist;
+        const toObsX = obsX - tofX;
+        const toObsY = obsY - tofY;
+        const centerDist = Math.hypot(toObsX, toObsY);
+        const faceDist = centerDist - hx;
+        if (faceDist > 0.02 && centerDist > 1e-4) {
+          const ux = toObsX / centerDist;
+          const uy = toObsY / centerDist;
+          const endX = obsX - ux * hx;
+          const endY = obsY - uy * hx;
           const px = -uy;
           const py = ux;
-          const aLen = Math.min(0.018, dist * 0.22);
+          const aLen = Math.min(0.018, faceDist * 0.22);
           const aWid = aLen * 0.5;
           const posAttr = this.dimLine.geometry.getAttribute('position');
           // Shaft
           posAttr.setXYZ(0, tofX, tofY, 0.004);
-          posAttr.setXYZ(1, frontX, 0, 0.004);
+          posAttr.setXYZ(1, endX, endY, 0.004);
           // Start arrowhead (pointing toward robot)
           posAttr.setXYZ(2, tofX, tofY, 0.004);
           posAttr.setXYZ(3, tofX + ux * aLen + px * aWid, tofY + uy * aLen + py * aWid, 0.004);
           posAttr.setXYZ(4, tofX, tofY, 0.004);
           posAttr.setXYZ(5, tofX + ux * aLen - px * aWid, tofY + uy * aLen - py * aWid, 0.004);
           // End arrowhead (pointing toward obstacle)
-          posAttr.setXYZ(6, frontX, 0, 0.004);
-          posAttr.setXYZ(7, frontX - ux * aLen + px * aWid, -uy * aLen + py * aWid, 0.004);
-          posAttr.setXYZ(8, frontX, 0, 0.004);
-          posAttr.setXYZ(9, frontX - ux * aLen - px * aWid, -uy * aLen - py * aWid, 0.004);
+          posAttr.setXYZ(6, endX, endY, 0.004);
+          posAttr.setXYZ(7, endX - ux * aLen + px * aWid, endY - uy * aLen + py * aWid, 0.004);
+          posAttr.setXYZ(8, endX, endY, 0.004);
+          posAttr.setXYZ(9, endX - ux * aLen - px * aWid, endY - uy * aLen - py * aWid, 0.004);
           posAttr.needsUpdate = true;
           this.dimLine.visible = true;
           this.dimVisible = true;
           // Convert midpoint from mjRoot (Z-up) to world (Y-up)
-          this.dimMidWorld.set((tofX + frontX) * 0.5, 0.005, -(tofY * 0.5));
-          const mm = st.tof_min_mm != null ? st.tof_min_mm : Math.round((frontX - tofX) * 1000);
+          this.dimMidWorld.set((tofX + endX) * 0.5, 0.005, -((tofY + endY) * 0.5));
+          const mm = st.tof_min_mm != null ? st.tof_min_mm : Math.round(faceDist * 1000);
           ui.stageDistTag.textContent = `${mm} mm`;
         } else {
           this.dimLine.visible = false;
@@ -775,12 +809,29 @@ async function ensureStage3D() {
 }
 
 function setCameraMode(mode, snap = true) {
+  if (appState.rendererMode === 'mjpeg' && mode === 'orbit') return;
   appState.cameraMode = mode;
   for (const btn of ui.camBtns) {
     btn.classList.toggle('is-active', btn.dataset.cam === mode);
   }
   if (stage3d && mode !== 'orbit') {
     stage3d.applyCameraPreset(mode, snap);
+  }
+  if (appState.rendererMode === 'mjpeg' && mode !== 'orbit') {
+    sendWs({ op: 'set_camera', mode });
+  }
+}
+
+function syncCameraButtonsForRenderer(mode) {
+  for (const btn of ui.camBtns) {
+    if (btn.dataset.cam === 'orbit') {
+      const dis = mode === 'mjpeg';
+      btn.disabled = dis;
+      btn.title = dis ? 'Orbit drag requires Three.js WebGL2' : '';
+    }
+  }
+  if (mode === 'mjpeg' && appState.cameraMode === 'orbit') {
+    setCameraMode('follow', true);
   }
 }
 
@@ -804,6 +855,7 @@ async function setRendererMode(mode) {
   appState.rendererMode = m;
   ui.btnRenderWebgl.classList.toggle('is-active', m === 'webgl');
   ui.btnRenderMjpeg.classList.toggle('is-active', m === 'mjpeg');
+  syncCameraButtonsForRenderer(m);
   if (m === 'mjpeg') {
     ui.stageCanvas.classList.add('is-hidden');
     ui.stageDistTag.classList.add('is-hidden');
@@ -1148,9 +1200,14 @@ function handleStateMessage(st) {
   ui.btnEstop.classList.toggle('is-latched', Boolean(st.estop));
   if (st.estop) {
     showAlert(`E-STOP latched (${st.estop_reason || 'local_estop'}) — torque cut. Enter operator name to clear.`, { estop: true });
-  } else if (!ui.estopResetRow.classList.contains('is-hidden')) {
-    hideAlert();
+  } else if (appState.alertKind === 'estop') {
+    hideAlert('estop');
+  } else if (!st.led_fault && appState.alertKind === 'led_fault') {
+    hideAlert('led_fault');
   }
+
+  // Close-session button enabled only when session is open
+  ui.btnCloseSession.disabled = !st.session_open;
 
   // Motion rows
   ui.mVx.textContent = `${Number(st.vx || 0).toFixed(2)} m/s`;
@@ -1167,9 +1224,13 @@ function handleStateMessage(st) {
   ui.btnObstacleToggle.setAttribute('aria-checked', String(obsEnabled));
   if (!appState.obstacleDragging) {
     if (obsEnabled) {
-      ui.obstacleSlider.value = st.obstacle_x_m.toFixed(2);
-      ui.obstacleVal.textContent = `${st.obstacle_x_m.toFixed(2)} m`;
-      syncSliderFill(st.obstacle_x_m);
+      const tx = Array.isArray(st.xpos) && st.xpos.length >= 5 ? st.xpos[3] : 0;
+      const ty = Array.isArray(st.xpos) && st.xpos.length >= 5 ? st.xpos[4] : 0;
+      const oy = typeof st.obstacle_y_m === 'number' ? st.obstacle_y_m : 0;
+      const relDist = Math.max(0.25, Math.min(1.5, Math.hypot(st.obstacle_x_m - tx, oy - ty)));
+      ui.obstacleSlider.value = relDist.toFixed(2);
+      ui.obstacleVal.textContent = `${relDist.toFixed(2)} m`;
+      syncSliderFill(relDist);
     } else {
       ui.obstacleVal.textContent = 'Off';
     }
@@ -1199,7 +1260,10 @@ function connectWs() {
   appState.ws = ws;
 
   ws.onopen = () => {
-    hideAlert();
+    hideAlert('disconnect');
+    if (appState.rendererMode === 'mjpeg' && appState.cameraMode !== 'orbit') {
+      sendWs({ op: 'set_camera', mode: appState.cameraMode });
+    }
     if (appState.heartbeatTimer) clearInterval(appState.heartbeatTimer);
     appState.heartbeatTimer = window.setInterval(() => {
       sendWs({ op: 'heartbeat' });
@@ -1216,11 +1280,12 @@ function connectWs() {
       if (appState.audit.length > 200) appState.audit.shift();
       renderAudit();
     } else if (msg.type === 'turn_result') {
+      if (msg.summary) ui.lastCaption.textContent = `Last: ${msg.summary}`;
       if (msg.ok) {
-        if (msg.summary) ui.lastCaption.textContent = `Last: ${msg.summary}`;
+        if (appState.alertKind && appState.alertKind !== 'estop') hideAlert();
         if (msg.spoken_text) speakText(msg.spoken_text);
       } else if (msg.code === 'rec_led_error') {
-        showAlert('REC LED fault active — cloud/local session blocked fail-closed (0 bytes sent).');
+        showAlert('REC LED fault active — session blocked fail-closed (0 bytes sent).', { kind: 'led_fault' });
       } else if (msg.code === 'estop') {
         showAlert('Command blocked: E-STOP is latched.', { estop: true });
       } else if (
@@ -1228,12 +1293,14 @@ function connectWs() {
         || msg.code === 'backend_open_failed'
         || msg.code === 'session_closed'
       ) {
-        showAlert(msg.reason || 'Voice backend failed.');
+        showAlert(msg.reason || 'Voice backend failed.', { kind: 'info' });
+      } else if (msg.spoken_text) {
+        speakText(msg.spoken_text);
       }
     } else if (msg.type === 'error') {
-      showAlert(msg.message || 'Command rejected.');
+      showAlert(msg.message || 'Command rejected.', { kind: 'error' });
       window.setTimeout(() => {
-        if (!appState.lastState?.estop) hideAlert();
+        hideAlert('error');
       }, 4500);
     }
   };
@@ -1243,7 +1310,7 @@ function connectWs() {
       clearInterval(appState.heartbeatTimer);
       appState.heartbeatTimer = null;
     }
-    showAlert('Disconnected from Microduck Live server — reconnecting...');
+    showAlert('Disconnected from Microduck Live server — reconnecting...', { kind: 'disconnect' });
     appState.reconnectTimer = window.setTimeout(connectWs, 1200);
   };
 }
@@ -1283,6 +1350,12 @@ function bindEvents() {
     cancelActivePtt();
     sendWs({ op: 'set_backend', backend: 'gemini_genai' });
   });
+
+  if (ui.btnAlertDismiss) {
+    ui.btnAlertDismiss.addEventListener('click', () => {
+      if (appState.alertKind !== 'estop') hideAlert();
+    });
+  }
 
   ui.btnReset.addEventListener('click', () => sendWs({ op: 'reset_sim' }));
   ui.btnEstop.addEventListener('click', () => sendWs({ op: 'estop', reason: 'ui_button' }));
@@ -1341,7 +1414,7 @@ function bindEvents() {
   ui.btnObstacleToggle.addEventListener('click', () => {
     const currentlyOn = ui.btnObstacleToggle.classList.contains('is-on');
     const xVal = parseFloat(ui.obstacleSlider.value) || 0.58;
-    sendWs({ op: 'set_obstacle', enabled: !currentlyOn, x_m: xVal });
+    sendWs({ op: 'set_obstacle', enabled: !currentlyOn, x_m: xVal, relative: true });
   });
 
   ui.obstacleSlider.addEventListener('pointerdown', () => { appState.obstacleDragging = true; });
@@ -1350,12 +1423,12 @@ function bindEvents() {
     const xVal = parseFloat(ui.obstacleSlider.value);
     ui.obstacleVal.textContent = `${xVal.toFixed(2)} m`;
     syncSliderFill(xVal);
-    sendWs({ op: 'set_obstacle', enabled: true, x_m: xVal });
+    sendWs({ op: 'set_obstacle', enabled: true, x_m: xVal, relative: true });
   });
   ui.obstacleSlider.addEventListener('change', () => {
     appState.obstacleDragging = false;
     const xVal = parseFloat(ui.obstacleSlider.value);
-    sendWs({ op: 'set_obstacle', enabled: true, x_m: xVal });
+    sendWs({ op: 'set_obstacle', enabled: true, x_m: xVal, relative: true });
   });
 
   ui.btnLedFault.addEventListener('click', () => {

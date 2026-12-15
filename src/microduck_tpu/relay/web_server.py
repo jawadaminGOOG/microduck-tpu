@@ -619,8 +619,14 @@ class _LazyMjpegRenderer:
         self._renderer: Any = None
         self._cam: Any = None
         self._opt: Any = None
+        self._cam_preset: str = "follow"
         self._state_lock = threading.Lock()
         self._closed = False
+
+    def set_camera_preset(self, mode: str) -> None:
+        if mode in ("follow", "front", "side"):
+            with self._state_lock:
+                self._cam_preset = mode
 
     def _render_once(self) -> bytes:
         with self._state_lock:
@@ -650,10 +656,25 @@ class _LazyMjpegRenderer:
         with self._state_lock:
             if self._closed:
                 raise RuntimeError("MJPEG renderer is closed.")
+            preset = self._cam_preset
         with self._body.lock:
             tx = float(self._body.data.qpos[0])
             ty = float(self._body.data.qpos[1])
-            self._cam.lookat[:] = [tx + 0.14, ty, 0.13]
+            if preset == "front":
+                self._cam.distance = 0.78
+                self._cam.elevation = -14.0
+                self._cam.azimuth = 176.0
+                self._cam.lookat[:] = [tx, ty, 0.13]
+            elif preset == "side":
+                self._cam.distance = 0.94
+                self._cam.elevation = -12.0
+                self._cam.azimuth = 90.0
+                self._cam.lookat[:] = [tx + 0.18, ty, 0.13]
+            else:
+                self._cam.distance = 0.92
+                self._cam.elevation = -22.0
+                self._cam.azimuth = 128.0
+                self._cam.lookat[:] = [tx + 0.14, ty, 0.13]
             self._renderer.update_scene(self._body.data, camera=self._cam, scene_option=self._opt)
         rgb = self._renderer.render()
         buf = io.BytesIO()
@@ -949,7 +970,7 @@ class LiveSimController:
                         "duration_s": None,
                         "approved": True,
                         "preview_only": False,
-                        "description": "Base 65→15 omnidirectional walking policy (mouth-v1).",
+                        "description": "Omnidirectional walking and standing base policy.",
                         "source": "base",
                         "badge": "",
                     },
@@ -1044,29 +1065,40 @@ class LiveSimController:
                 self.body.step_physics(4)
             snap = self.body.snapshot_state()
 
-            # Compute live ToF clearance & band (even while stationary).
+            # Compute live ToF clearance & band ONLY during upright standing outside active skills
+            # (suppresses floor hits during bowing skills, falls, and E-STOP collapses) with 15 mm hysteresis.
             tof_min_mm = tick.command.tof_min_mm
             if tof_min_mm is None:
                 _, tof_min_mm, _ = self.daemon.supervisor.tof_guard.forward_scale()
 
+            tof_active_context = (
+                not tick.command.estop
+                and tick.posture == "standing"
+                and tick.command.skill_phase == "idle"
+            )
             tof_band = "clear"
-            for r in tick.command.reasons:
-                if r.startswith("tof_stop"):
-                    tof_band = "stop"
-                elif r.startswith("tof_slow") and tof_band != "stop":
-                    tof_band = "slow"
-            if tof_band == "clear" and tof_min_mm is not None:
-                if tof_min_mm <= self.limits.tof_stop_mm:
-                    tof_band = "stop"
-                elif tof_min_mm < self.limits.tof_slow_mm:
-                    tof_band = "slow"
-            if tof_band != self._prev_tof_band:
-                if tof_band == "stop":
-                    self._record_audit("block", f"ToF STOP triggered ({tof_min_mm} mm)")
-                    self._last_summary = f"ToF STOP ({tof_min_mm} mm) — forward motion halted"
-                elif tof_band == "slow":
-                    self._record_audit("warn", f"ToF SLOW zone ({tof_min_mm} mm)")
-                self._prev_tof_band = tof_band
+            if tof_active_context:
+                for r in tick.command.reasons:
+                    if r.startswith("tof_stop"):
+                        tof_band = "stop"
+                    elif r.startswith("tof_slow") and tof_band != "stop":
+                        tof_band = "slow"
+                if tof_band == "clear" and tof_min_mm is not None:
+                    stop_hi = self.limits.tof_stop_mm + (15 if self._prev_tof_band == "stop" else 0)
+                    slow_hi = self.limits.tof_slow_mm + (15 if self._prev_tof_band in ("stop", "slow") else 0)
+                    if tof_min_mm <= stop_hi:
+                        tof_band = "stop"
+                    elif tof_min_mm < slow_hi:
+                        tof_band = "slow"
+                if tof_band != self._prev_tof_band:
+                    if tof_band == "stop":
+                        self._record_audit("block", f"ToF STOP triggered ({tof_min_mm} mm)")
+                        self._last_summary = f"ToF STOP ({tof_min_mm} mm) — forward motion halted"
+                    elif tof_band == "slow":
+                        self._record_audit("warn", f"ToF SLOW zone ({tof_min_mm} mm)")
+                    self._prev_tof_band = tof_band
+            else:
+                self._prev_tof_band = "clear"
 
             sk_key = (tick.command.policy, tick.command.skill_phase)
             if sk_key != self._prev_skill_key:
@@ -1112,6 +1144,7 @@ class LiveSimController:
                 "tof_band": tof_band,
                 "tof": _format_tof(self.daemon.last_tof),
                 "obstacle_x_m": snap["obstacle_x_m"],
+                "obstacle_y_m": snap.get("obstacle_y_m", 0.0),
                 "tof_origin": [round(float(x), 4) for x in snap["tof_origin"]],
                 "rec_active": bool(self.rec_led.active),
                 "led_fault": bool(self.rec_led.fail_on_enable),
@@ -1190,6 +1223,8 @@ class LiveSimController:
 
     def close_session(self, reason: str = "operator_close") -> dict[str, Any]:
         with self._lock:
+            if not self.session.is_open:
+                return {"ok": True, "session_open": False, "already_closed": True}
             self._epoch += 1
             self.lease.clear()
             self.daemon.supervisor.stop_motion()
@@ -1197,19 +1232,49 @@ class LiveSimController:
             self._record_audit("info", f"Session closed ({reason}); REC LED off")
             return {"ok": True, "session_open": False}
 
-    def set_obstacle(self, *, enabled: bool, x_m: float | None = None) -> dict[str, Any]:
+    def set_camera_preset(self, mode: str) -> dict[str, Any]:
+        if mode not in ("follow", "front", "side", "orbit"):
+            raise ValueError(f"Unsupported camera preset: {mode!r}")
+        if self.mjpeg is not None and mode in ("follow", "front", "side"):
+            self.mjpeg.set_camera_preset(mode)
+        return {"ok": True, "mode": mode}
+
+    def set_obstacle(
+        self,
+        *,
+        enabled: bool,
+        x_m: float | None = None,
+        relative: bool = False,
+    ) -> dict[str, Any]:
         if not isinstance(enabled, bool):
             raise TypeError("enabled must be a boolean.")
-        target: float | None = None
+        if not isinstance(relative, bool):
+            raise TypeError("relative must be a boolean.")
+        dist_m: float | None = None
         if enabled:
             if isinstance(x_m, bool) or not isinstance(x_m, (int, float)) or not math.isfinite(float(x_m)):
                 raise ValueError("x_m must be a finite number when obstacle is enabled.")
-            target = float(np.clip(float(x_m), OBSTACLE_MIN_X_M, OBSTACLE_MAX_X_M))
+            dist_m = float(np.clip(float(x_m), OBSTACLE_MIN_X_M, OBSTACLE_MAX_X_M))
         with self._lock:
-            self.body.set_obstacle(target)
-            msg = f"Obstacle placed at {target:.2f} m" if target is not None else "Obstacle hidden"
+            if dist_m is None:
+                self.body.set_obstacle(None)
+                self._record_audit("info", "Obstacle hidden")
+                return {"ok": True, "enabled": False, "x_m": None, "y_m": 0.0}
+            if relative:
+                snap = self.body.snapshot_state()
+                qpos = snap["qpos"]
+                tx, ty = float(qpos[0]), float(qpos[1])
+                w, qx, qy, qz = float(qpos[3]), float(qpos[4]), float(qpos[5]), float(qpos[6])
+                yaw = math.atan2(2.0 * (w * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+                world_x = float(np.clip(tx + dist_m * math.cos(yaw), -4.0, 4.0))
+                world_y = float(np.clip(ty + dist_m * math.sin(yaw), -4.0, 4.0))
+            else:
+                world_x = dist_m
+                world_y = 0.0
+            self.body.set_obstacle(world_x, world_y)
+            msg = f"Obstacle placed {dist_m:.2f} m ahead" if relative else f"Obstacle placed at {world_x:.2f} m"
             self._record_audit("info", msg)
-            return {"ok": True, "enabled": target is not None, "x_m": target}
+            return {"ok": True, "enabled": True, "x_m": world_x, "y_m": world_y, "rel_m": dist_m}
 
     def set_led_fault(self, *, enabled: bool) -> dict[str, Any]:
         if not isinstance(enabled, bool):
@@ -1348,6 +1413,8 @@ class LiveSimController:
                             "reason": "Session closed; wake phrase not detected.",
                         }
                     open_trigger = "wake_word"
+                elif trigger == "text":
+                    open_trigger = "text_input"
                 else:
                     open_trigger = "ptt_button"
                 try:
@@ -1491,12 +1558,18 @@ class LiveSimController:
                 outcome = turn.spoken_text[:48] if turn.spoken_text else "no action"
             self._last_summary = f'"{inp_label}" → {outcome}'
 
+            all_rejected = bool(records) and all(not r.accepted for r in records)
+            spoken = (
+                f"Cannot run that right now ({records[0].reason})."
+                if all_rejected
+                else turn.spoken_text
+            )
             result = {
                 "type": "turn_result",
-                "ok": True,
+                "ok": not all_rejected,
                 "backend": backend_id,
                 "input": text if text is not None else f"[audio {len(pcm16 or b'')} B]",
-                "spoken_text": turn.spoken_text,
+                "spoken_text": spoken,
                 "end_session": turn.end_session,
                 "records": [
                     {"tool": r.tool, "accepted": r.accepted, "reason": r.reason, "args": r.args}
@@ -1880,10 +1953,15 @@ def create_app(
             res = controller.reset_sim()
             await ws.send_json({"type": "ack", "op": op, **res})
         elif op == "set_obstacle":
+            raw_rel = msg.get("relative", False)
             res = controller.set_obstacle(
                 enabled=msg.get("enabled"),
                 x_m=msg.get("x_m"),
+                relative=raw_rel,
             )
+            await ws.send_json({"type": "ack", "op": op, **res})
+        elif op == "set_camera":
+            res = controller.set_camera_preset(str(msg.get("mode", "")))
             await ws.send_json({"type": "ack", "op": op, **res})
         elif op == "set_led_fault":
             res = controller.set_led_fault(enabled=msg.get("enabled"))

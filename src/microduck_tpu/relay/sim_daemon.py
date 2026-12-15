@@ -213,6 +213,7 @@ class BamDuckBodyServer:
             raise ValueError(f"obstacle_half_size must be 3 positive finite numbers, got {obstacle_half_size!r}.")
         self._obstacle_half_size = tuple(float(v) for v in obstacle_half_size)
         self._obstacle_x_m: float | None = None
+        self._obstacle_y_m: float = 0.0
 
         spec_hook: Callable[[Any], None] | None = None
         if obstacle_x_m is not None or enable_obstacle_geom:
@@ -392,6 +393,7 @@ class BamDuckBodyServer:
         mj = self._mj
         dofs = self.layout.actuated_qvel_adr
         with self.lock:
+            tick_mg_peak = 0.0
             for _ in range(substeps):
                 if self.torque_on:
                     held = self.delay.push_and_sample(self.targets)
@@ -411,11 +413,12 @@ class BamDuckBodyServer:
                     if np.any(self._mg_mask):
                         cur_mg = float(np.max(np.abs(i_supply[self._mg_mask])))
                         if math.isfinite(cur_mg):
-                            self._mg_peak_a = max(self._mg_peak_a, cur_mg)
+                            tick_mg_peak = max(tick_mg_peak, cur_mg)
                 else:
                     self.data.ctrl[: L.N_JOINTS] = 0.0
                     self.prev_motor_torque[:] = 0.0
                 mj.mj_step(self.model, self.data)
+            self._mg_peak_a = tick_mg_peak if self.torque_on else 0.0
 
     def reset(self) -> None:
         """Reset MuJoCo state, actuator delay buffer, and peak current to STAND."""
@@ -432,7 +435,7 @@ class BamDuckBodyServer:
             self._mg_peak_a = 0.0
             mj.mj_forward(self.model, self.data)
 
-    def set_obstacle(self, x_m: float | None) -> None:
+    def set_obstacle(self, x_m: float | None, y_m: float = 0.0) -> None:
         """Move or hide the pre-compiled ``sim_obstacle`` geom without recompiling."""
         if self.obstacle_geom_id < 0:
             raise RuntimeError(
@@ -441,20 +444,25 @@ class BamDuckBodyServer:
         if x_m is not None:
             if isinstance(x_m, bool) or not isinstance(x_m, (int, float)) or not math.isfinite(float(x_m)):
                 raise ValueError(f"obstacle x_m must be finite or None, got {x_m!r}.")
+            if isinstance(y_m, bool) or not isinstance(y_m, (int, float)) or not math.isfinite(float(y_m)):
+                raise ValueError(f"obstacle y_m must be finite, got {y_m!r}.")
             new_x: float | None = float(x_m)
+            new_y = float(y_m)
         else:
             new_x = None
+            new_y = 0.0
         mj = self._mj
         gid = self.obstacle_geom_id
         hz = self._obstacle_half_size[2]
         with self.lock:
             self._obstacle_x_m = new_x
+            self._obstacle_y_m = new_y
             if new_x is None:
                 self.model.geom_pos[gid] = [0.0, 0.0, -5.0]
                 self.model.geom_contype[gid] = 0
                 self.model.geom_conaffinity[gid] = 0
             else:
-                self.model.geom_pos[gid] = [new_x, 0.0, hz]
+                self.model.geom_pos[gid] = [new_x, new_y, hz]
                 self.model.geom_contype[gid] = 1
                 self.model.geom_conaffinity[gid] = 1
             mj.mj_forward(self.model, self.data)
@@ -472,6 +480,7 @@ class BamDuckBodyServer:
             sim_t = float(self.data.time)
             tof_origin = self.data.site_xpos[self.tof_site].copy()
             obs_x = self._obstacle_x_m
+            obs_y = self._obstacle_y_m
             mg_peak = self._mg_peak_a
         rot = np.zeros(9, dtype=np.float64)
         mj.mju_quat2Mat(rot, quat)
@@ -484,6 +493,7 @@ class BamDuckBodyServer:
             "body_vx": float(body_vel[0]),
             "body_wz": ang_vel_z,
             "obstacle_x_m": obs_x,
+            "obstacle_y_m": obs_y,
             "tof_origin": tof_origin,
             "mg_peak_a": float(mg_peak),
         }
