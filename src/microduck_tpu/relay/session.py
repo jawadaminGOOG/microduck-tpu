@@ -436,12 +436,31 @@ class RelaySession:
         return self._close_reason
 
     @property
+    def elapsed_s(self) -> float:
+        if not self._open:
+            return 0.0
+        return max(0.0, self._clock() - self._opened_at)
+
+    @property
     def last_spoken(self) -> str:
         return self._last_spoken
 
     def matches_wake_word(self, transcript: str) -> bool:
         low = transcript.strip().lower()
         return any(phrase.strip().lower() in low for phrase in self.config.wake_phrases if phrase.strip())
+
+    def refresh_activity(self) -> bool:
+        """Poll timeouts and refresh activity timestamp only if the session stays open.
+
+        Never implicitly re-opens a timed-out session (preserves wake-word and
+        ``max_session_s`` privacy gates).
+        """
+        if not self._open:
+            return False
+        if self.poll_timeouts() is not None:
+            return False
+        self._last_activity = self._clock()
+        return True
 
     def open_on_trigger(self, *, trigger: str = "wake_word") -> bool:
         """Open a cloud session ONLY after verifying the REC LED engaged."""
@@ -588,6 +607,10 @@ class RelaySession:
             self.close("backend_error")
             raise
         return True
+
+    def apply_turn(self, turn: CloudTurn, *, posture: Posture) -> list[DispatchRecord]:
+        """Apply a ``CloudTurn`` produced outside the 50 Hz lock through ``SafetySupervisor``."""
+        return self._apply_turn(turn, posture=posture)
 
     def _apply_turn(self, turn: CloudTurn, *, posture: Posture) -> list[DispatchRecord]:
         records: list[DispatchRecord] = []

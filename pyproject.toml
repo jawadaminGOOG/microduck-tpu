@@ -33,6 +33,9 @@ eval = [
     "pillow>=10.0",
     "huggingface_hub>=0.27.0",
 ]
+ui = [
+    "aiohttp>=3.10",
+]
 cloud = [
     "google-cloud-storage>=2.18",
     "google-genai>=1.0",

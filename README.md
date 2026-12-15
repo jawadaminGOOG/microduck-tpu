@@ -78,6 +78,27 @@ MUJOCO_GL=egl python3 scripts/run_relay_sim.py \
   --render-gif showcase_out/relay_rehearsal.gif
 ```
 
+Launch the interactive browser voice-control simulation console (full-mesh CPU MuJoCo physics streamed at 50 Hz to Three.js WebGL2, with an opt-in server-side MJPEG fallback). The default `local` backend is a deterministic rule router requiring no API key; pass `--backend gemini` with `--vertexai` or `GEMINI_API_KEY` for turn-based Gemini tool calling. Fetch the cached Three.js modules once before launching:
+
+```bash
+python3 scripts/fetch_assets.py --with-threejs
+
+.venv-eval/bin/python scripts/run_live_ui.py \
+  --walk-onnx walk/policy.onnx --bow-onnx bow/policy.onnx \
+  --port 8765
+
+# From a laptop over SSH (localhost is a secure context for browser mic access):
+# ssh -L 8765:127.0.0.1:8765 <remote-host>
+```
+
+Verify post-training custom-op parity between the MJX training solver, PyTorch/JAX/ONNX actor outputs, and full-mesh CPU MuJoCo:
+
+```bash
+JAX_PLATFORMS=cpu python3 scripts/verify_parity.py \
+  --mode bow --onnx bow/policy.onnx --checkpoint bow/ckpt.pt \
+  --fail-on-mismatch
+```
+
 Run, filter, and review a parallel eight-core trick-factory sweep. The evaluation subcommand accepts a local directory only, so download exported candidates from Cloud Storage before evaluating them:
 
 ```bash

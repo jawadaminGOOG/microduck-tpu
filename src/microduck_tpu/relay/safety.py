@@ -476,6 +476,16 @@ class SafetySupervisor:
         self.skills.request_unwind()
         self.watchdog.feed()
 
+    def reset_commands(self) -> None:
+        """Zero active motion, head, mouth, and skill state without clearing a latched E-STOP."""
+        self._req_twist[:] = 0.0
+        self._cur_twist[:] = 0.0
+        self._req_head[:] = 0.0
+        self._cur_head[:] = 0.0
+        self._req_mouth = float(MOUTH_CLOSED)
+        self._mode = "manual"
+        self.skills.abort()
+
     def trigger_estop(self, reason: str = "local_estop") -> None:
         self.estop.trigger(reason)
         self._req_twist[:] = 0.0

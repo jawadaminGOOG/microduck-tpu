@@ -1,0 +1,590 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-15T22:10:00Z",
+  "title": "Design System: Microduck Live",
+  "extensions": {
+    "colorMeta": {
+      "signal-orange-btn": {
+        "role": "primary",
+        "displayName": "Signal Orange Dark",
+        "canonical": "#c84b0e",
+        "tonalRamp": [
+          "oklch(22% 0.08 42)",
+          "oklch(32% 0.12 42)",
+          "oklch(44% 0.15 42)",
+          "oklch(55% 0.17 42)",
+          "oklch(66% 0.16 42)",
+          "oklch(78% 0.11 42)",
+          "oklch(89% 0.06 42)",
+          "oklch(96% 0.025 42)"
+        ]
+      },
+      "signal-orange-btn-hover": {
+        "role": "primary",
+        "displayName": "Signal Orange Hover",
+        "canonical": "#b24009",
+        "tonalRamp": [
+          "oklch(20% 0.08 42)",
+          "oklch(30% 0.12 42)",
+          "oklch(40% 0.15 42)",
+          "oklch(50% 0.16 42)",
+          "oklch(62% 0.15 42)",
+          "oklch(75% 0.10 42)",
+          "oklch(87% 0.05 42)",
+          "oklch(95% 0.02 42)"
+        ]
+      },
+      "signal-orange": {
+        "role": "primary",
+        "displayName": "Signal Orange",
+        "canonical": "#e85d1a",
+        "tonalRamp": [
+          "oklch(24% 0.09 42)",
+          "oklch(36% 0.14 42)",
+          "oklch(48% 0.17 42)",
+          "oklch(62% 0.19 42)",
+          "oklch(72% 0.16 42)",
+          "oklch(82% 0.11 42)",
+          "oklch(91% 0.05 42)",
+          "oklch(97% 0.02 42)"
+        ]
+      },
+      "signal-orange-tint": {
+        "role": "primary",
+        "displayName": "Signal Orange Tint",
+        "canonical": "#fef1ea",
+        "tonalRamp": [
+          "oklch(22% 0.04 42)",
+          "oklch(34% 0.05 42)",
+          "oklch(48% 0.05 42)",
+          "oklch(62% 0.05 42)",
+          "oklch(74% 0.04 42)",
+          "oklch(85% 0.035 42)",
+          "oklch(93% 0.025 42)",
+          "oklch(97% 0.015 42)"
+        ]
+      },
+      "signal-orange-border": {
+        "role": "primary",
+        "displayName": "Signal Orange Hairline",
+        "canonical": "#f4c8b0",
+        "tonalRamp": [
+          "oklch(22% 0.05 42)",
+          "oklch(34% 0.07 42)",
+          "oklch(48% 0.08 42)",
+          "oklch(62% 0.08 42)",
+          "oklch(74% 0.07 42)",
+          "oklch(84% 0.065 42)",
+          "oklch(91% 0.04 42)",
+          "oklch(96% 0.02 42)"
+        ]
+      },
+      "safety-crimson": {
+        "role": "secondary",
+        "displayName": "Safety Crimson",
+        "canonical": "#c92a2a",
+        "tonalRamp": [
+          "oklch(22% 0.09 25)",
+          "oklch(32% 0.14 25)",
+          "oklch(43% 0.17 25)",
+          "oklch(53% 0.19 25)",
+          "oklch(65% 0.16 25)",
+          "oklch(78% 0.11 25)",
+          "oklch(89% 0.05 25)",
+          "oklch(96% 0.02 25)"
+        ]
+      },
+      "safety-crimson-hover": {
+        "role": "secondary",
+        "displayName": "Safety Crimson Hover",
+        "canonical": "#ad2121",
+        "tonalRamp": [
+          "oklch(20% 0.09 25)",
+          "oklch(30% 0.13 25)",
+          "oklch(40% 0.16 25)",
+          "oklch(49% 0.17 25)",
+          "oklch(62% 0.15 25)",
+          "oklch(75% 0.10 25)",
+          "oklch(87% 0.05 25)",
+          "oklch(95% 0.02 25)"
+        ]
+      },
+      "safety-crimson-tint": {
+        "role": "secondary",
+        "displayName": "Safety Crimson Tint",
+        "canonical": "#fdf0f0",
+        "tonalRamp": [
+          "oklch(22% 0.03 25)",
+          "oklch(34% 0.04 25)",
+          "oklch(48% 0.04 25)",
+          "oklch(62% 0.04 25)",
+          "oklch(74% 0.035 25)",
+          "oklch(85% 0.03 25)",
+          "oklch(93% 0.02 25)",
+          "oklch(97% 0.012 25)"
+        ]
+      },
+      "safety-crimson-border": {
+        "role": "secondary",
+        "displayName": "Safety Crimson Hairline",
+        "canonical": "#f3c4c4",
+        "tonalRamp": [
+          "oklch(22% 0.05 25)",
+          "oklch(34% 0.06 25)",
+          "oklch(48% 0.07 25)",
+          "oklch(62% 0.07 25)",
+          "oklch(74% 0.065 25)",
+          "oklch(84% 0.055 25)",
+          "oklch(91% 0.035 25)",
+          "oklch(96% 0.018 25)"
+        ]
+      },
+      "tof-slate": {
+        "role": "tertiary",
+        "displayName": "ToF Slate",
+        "canonical": "#263547",
+        "tonalRamp": [
+          "oklch(18% 0.035 250)",
+          "oklch(26% 0.042 250)",
+          "oklch(34% 0.045 250)",
+          "oklch(45% 0.045 250)",
+          "oklch(58% 0.04 250)",
+          "oklch(72% 0.03 250)",
+          "oklch(86% 0.02 250)",
+          "oklch(95% 0.01 250)"
+        ]
+      },
+      "caution-amber": {
+        "role": "tertiary",
+        "displayName": "Caution Amber",
+        "canonical": "#9c4a00",
+        "tonalRamp": [
+          "oklch(22% 0.07 62)",
+          "oklch(34% 0.10 62)",
+          "oklch(47% 0.13 62)",
+          "oklch(58% 0.14 62)",
+          "oklch(70% 0.13 62)",
+          "oklch(81% 0.09 62)",
+          "oklch(90% 0.05 62)",
+          "oklch(96% 0.02 62)"
+        ]
+      },
+      "caution-tint": {
+        "role": "tertiary",
+        "displayName": "Caution Tint",
+        "canonical": "#fef3c7",
+        "tonalRamp": [
+          "oklch(24% 0.04 85)",
+          "oklch(36% 0.06 85)",
+          "oklch(50% 0.07 85)",
+          "oklch(64% 0.08 85)",
+          "oklch(76% 0.08 85)",
+          "oklch(86% 0.07 85)",
+          "oklch(93% 0.06 85)",
+          "oklch(97% 0.04 85)"
+        ]
+      },
+      "terracotta-obstacle": {
+        "role": "tertiary",
+        "displayName": "Terracotta Obstacle",
+        "canonical": "#db573b",
+        "tonalRamp": [
+          "oklch(22% 0.08 32)",
+          "oklch(34% 0.12 32)",
+          "oklch(46% 0.15 32)",
+          "oklch(59% 0.16 32)",
+          "oklch(70% 0.14 32)",
+          "oklch(80% 0.10 32)",
+          "oklch(90% 0.05 32)",
+          "oklch(96% 0.02 32)"
+        ]
+      },
+      "rail-slate": {
+        "role": "neutral",
+        "displayName": "Rail Slate",
+        "canonical": "#273444",
+        "tonalRamp": [
+          "oklch(18% 0.03 250)",
+          "oklch(25% 0.038 250)",
+          "oklch(34% 0.04 250)",
+          "oklch(46% 0.038 250)",
+          "oklch(59% 0.032 250)",
+          "oklch(73% 0.024 250)",
+          "oklch(86% 0.015 250)",
+          "oklch(95% 0.008 250)"
+        ]
+      },
+      "rail-slate-active": {
+        "role": "neutral",
+        "displayName": "Rail Slate Active",
+        "canonical": "#364659",
+        "tonalRamp": [
+          "oklch(19% 0.032 250)",
+          "oklch(28% 0.04 250)",
+          "oklch(38% 0.042 250)",
+          "oklch(49% 0.04 250)",
+          "oklch(62% 0.034 250)",
+          "oklch(75% 0.025 250)",
+          "oklch(87% 0.015 250)",
+          "oklch(96% 0.008 250)"
+        ]
+      },
+      "rail-ink": {
+        "role": "neutral",
+        "displayName": "Rail Ink",
+        "canonical": "#cbd5e1",
+        "tonalRamp": [
+          "oklch(20% 0.02 250)",
+          "oklch(32% 0.022 250)",
+          "oklch(45% 0.024 250)",
+          "oklch(58% 0.024 250)",
+          "oklch(71% 0.022 250)",
+          "oklch(83% 0.02 250)",
+          "oklch(91% 0.014 250)",
+          "oklch(97% 0.008 250)"
+        ]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "Studio White",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "oklch(20% 0 0)",
+          "oklch(32% 0 0)",
+          "oklch(45% 0 0)",
+          "oklch(58% 0 0)",
+          "oklch(72% 0 0)",
+          "oklch(84% 0 0)",
+          "oklch(94% 0 0)",
+          "oklch(100% 0 0)"
+        ]
+      },
+      "surface-subtle": {
+        "role": "neutral",
+        "displayName": "Subtle Surface",
+        "canonical": "#f4f6f8",
+        "tonalRamp": [
+          "oklch(20% 0.008 240)",
+          "oklch(32% 0.009 240)",
+          "oklch(45% 0.01 240)",
+          "oklch(58% 0.01 240)",
+          "oklch(72% 0.009 240)",
+          "oklch(84% 0.008 240)",
+          "oklch(93% 0.006 240)",
+          "oklch(97% 0.005 240)"
+        ]
+      },
+      "stage-stone": {
+        "role": "neutral",
+        "displayName": "Stage Stone",
+        "canonical": "#e3e6e8",
+        "tonalRamp": [
+          "oklch(20% 0.007 235)",
+          "oklch(32% 0.008 235)",
+          "oklch(45% 0.009 235)",
+          "oklch(58% 0.009 235)",
+          "oklch(72% 0.008 235)",
+          "oklch(84% 0.007 235)",
+          "oklch(92% 0.006 235)",
+          "oklch(97% 0.004 235)"
+        ]
+      },
+      "hairline": {
+        "role": "neutral",
+        "displayName": "Cool Hairline",
+        "canonical": "#d8dee4",
+        "tonalRamp": [
+          "oklch(20% 0.012 245)",
+          "oklch(32% 0.014 245)",
+          "oklch(45% 0.015 245)",
+          "oklch(58% 0.015 245)",
+          "oklch(72% 0.014 245)",
+          "oklch(83% 0.013 245)",
+          "oklch(90% 0.01 245)",
+          "oklch(96% 0.006 245)"
+        ]
+      },
+      "hairline-strong": {
+        "role": "neutral",
+        "displayName": "Strong Hairline",
+        "canonical": "#c5ced7",
+        "tonalRamp": [
+          "oklch(20% 0.016 245)",
+          "oklch(32% 0.018 245)",
+          "oklch(45% 0.019 245)",
+          "oklch(58% 0.019 245)",
+          "oklch(71% 0.018 245)",
+          "oklch(82% 0.016 245)",
+          "oklch(90% 0.012 245)",
+          "oklch(96% 0.006 245)"
+        ]
+      },
+      "ink-primary": {
+        "role": "neutral",
+        "displayName": "Primary Ink",
+        "canonical": "#141c26",
+        "tonalRamp": [
+          "oklch(16% 0.025 250)",
+          "oklch(23% 0.028 250)",
+          "oklch(34% 0.028 250)",
+          "oklch(46% 0.026 250)",
+          "oklch(60% 0.022 250)",
+          "oklch(74% 0.016 250)",
+          "oklch(87% 0.01 250)",
+          "oklch(96% 0.005 250)"
+        ]
+      },
+      "ink-secondary": {
+        "role": "neutral",
+        "displayName": "Secondary Ink",
+        "canonical": "#4a5562",
+        "tonalRamp": [
+          "oklch(18% 0.02 250)",
+          "oklch(29% 0.022 250)",
+          "oklch(40% 0.024 250)",
+          "oklch(50% 0.023 250)",
+          "oklch(63% 0.02 250)",
+          "oklch(76% 0.015 250)",
+          "oklch(88% 0.01 250)",
+          "oklch(96% 0.005 250)"
+        ]
+      },
+      "ink-muted": {
+        "role": "neutral",
+        "displayName": "Muted Ink",
+        "canonical": "#5c6773",
+        "tonalRamp": [
+          "oklch(19% 0.018 250)",
+          "oklch(31% 0.02 250)",
+          "oklch(43% 0.022 250)",
+          "oklch(53% 0.021 250)",
+          "oklch(65% 0.018 250)",
+          "oklch(77% 0.014 250)",
+          "oklch(89% 0.009 250)",
+          "oklch(96% 0.004 250)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Top-bar application wordmark (21px desktop, 18px mobile)."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Right drawer active panel heading."
+      },
+      "section-title": {
+        "displayName": "Section Title",
+        "purpose": "Drawer section headers, skill card names, and primary control labels."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Default UI copy, session timer (tabular), and primary voice CTA."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Segmented toggles, camera presets, status pills, quick actions, and motion rows."
+      },
+      "caption": {
+        "displayName": "Caption",
+        "purpose": "Drawer subtitle, audit entries, panel notes, REC pill, and last-command caption."
+      },
+      "micro": {
+        "displayName": "Micro",
+        "purpose": "Left rail navigation tab labels beneath 20px icons."
+      }
+    },
+    "shadows": [
+      {
+        "name": "float",
+        "value": "0 4px 16px rgba(20, 28, 38, 0.08), 0 1px 3px rgba(20, 28, 38, 0.06)",
+        "purpose": "Floating camera preset bar, bottom voice bar, and stage alert banner over the 3D stage."
+      },
+      {
+        "name": "segment-active",
+        "value": "0 1px 2px rgba(20, 28, 38, 0.1)",
+        "purpose": "Selected option inside recessed segmented controls."
+      },
+      {
+        "name": "dist-tag",
+        "value": "0 2px 6px rgba(20, 28, 38, 0.1)",
+        "purpose": "Projected 3D obstacle clearance callout tag."
+      },
+      {
+        "name": "tof-badge",
+        "value": "0 2px 8px rgba(0, 0, 0, 0.28)",
+        "purpose": "White distance badge centered over the dark 8x8 ToF sensor matrix."
+      },
+      {
+        "name": "estop-latched",
+        "value": "0 0 0 3px rgba(201, 42, 42, 0.28)",
+        "purpose": "Persistent crimson ring when E-STOP is latched."
+      },
+      {
+        "name": "ptt-listening",
+        "value": "0 0 0 3px rgba(201, 42, 42, 0.24)",
+        "purpose": "Active crimson ring on Push to Talk while listening."
+      }
+    ],
+    "motion": [
+      {
+        "name": "press-fast",
+        "value": "80ms ease-out",
+        "purpose": "Immediate tactile transform on E-STOP press."
+      },
+      {
+        "name": "control-hover",
+        "value": "120ms ease-out",
+        "purpose": "Background, border, and ring transitions on buttons, chips, and camera presets."
+      },
+      {
+        "name": "switch-slide",
+        "value": "140ms ease-out",
+        "purpose": "Toggle switch track/thumb translation, segmented control lift, and rail tab hover."
+      },
+      {
+        "name": "rec-pulse",
+        "value": "1.4s ease-in-out infinite",
+        "purpose": "Opacity pulse (1 to 0.35) reserved strictly for the live REC status dot."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "mobile",
+        "value": "960px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Push to Talk Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Primary voice CTA in the floating bottom bar; shifts to safety crimson with a 3px ring while listening.",
+      "html": "<button type=\"button\" class=\"ds-btn-ptt\"><svg viewBox=\"0 0 20 20\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"7\" y=\"2.5\" width=\"6\" height=\"9.5\" rx=\"3\"/><path d=\"M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.8M7.5 17.8h5\"/></svg><span>Push to Talk</span></button>",
+      "css": ".ds-btn-ptt { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 38px; padding: 0 16px; border: 0; border-radius: var(--radius-md, 8px); background: var(--orange-btn, #c84b0e); color: #ffffff; font-family: var(--font-ui, 'Cabin', sans-serif); font-weight: 700; font-size: 14px; cursor: pointer; transition: background-color 120ms ease-out, box-shadow 120ms ease-out; } .ds-btn-ptt:hover { background: var(--orange-btn-hover, #b24009); } .ds-btn-ptt:active { background: var(--crimson, #c92a2a); box-shadow: 0 0 0 3px rgba(201, 42, 42, 0.24); } .ds-btn-ptt:focus-visible { outline: 2px solid var(--orange-btn, #c84b0e); outline-offset: 2px; }"
+    },
+    {
+      "name": "Emergency Stop (E-STOP)",
+      "kind": "button",
+      "refersTo": "button-estop",
+      "description": "Latching local emergency stop button anchored in the top-right bar.",
+      "html": "<button type=\"button\" class=\"ds-btn-estop\">E-STOP</button>",
+      "css": ".ds-btn-estop { height: 36px; padding: 0 16px; border: 0; border-radius: var(--radius-md, 8px); background: var(--crimson, #c92a2a); color: #ffffff; font-family: var(--font-ui, 'Cabin', sans-serif); font-weight: 700; font-size: 13.5px; letter-spacing: 0.03em; cursor: pointer; transition: background-color 120ms ease-out, transform 80ms ease-out; } .ds-btn-estop:hover { background: var(--crimson-hover, #ad2121); } .ds-btn-estop:active { box-shadow: 0 0 0 3px rgba(201, 42, 42, 0.28); } .ds-btn-estop:focus-visible { outline: 2px solid var(--orange-btn, #c84b0e); outline-offset: 2px; }"
+    },
+    {
+      "name": "Outline Action Button",
+      "kind": "button",
+      "refersTo": "button-outline",
+      "description": "Secondary studio action used for Reset, Clear E-STOP, and session controls.",
+      "html": "<button type=\"button\" class=\"ds-btn-outline\">Reset</button>",
+      "css": ".ds-btn-outline { height: 36px; padding: 0 14px; border-radius: var(--radius-md, 8px); border: 1px solid var(--hairline-strong, #c5ced7); background: var(--surface, #ffffff); color: var(--ink-primary, #141c26); font-family: var(--font-ui, 'Cabin', sans-serif); font-weight: 600; font-size: 13.5px; cursor: pointer; transition: background-color 120ms ease-out, border-color 120ms ease-out; } .ds-btn-outline:hover { background: var(--surface-subtle, #f4f6f8); border-color: #aeb9c5; } .ds-btn-outline:focus-visible { outline: 2px solid var(--orange-btn, #c84b0e); outline-offset: 2px; }"
+    },
+    {
+      "name": "Segmented Backend Switch",
+      "kind": "nav",
+      "refersTo": "segmented-item-active",
+      "description": "Recessed two-state mode selector for voice backend and viewport renderer switching.",
+      "html": "<div class=\"ds-segmented\" role=\"group\" aria-label=\"Voice backend\"><button type=\"button\" class=\"ds-seg-btn ds-is-active\">Local Intent</button><button type=\"button\" class=\"ds-seg-btn\">Gemini</button></div>",
+      "css": ".ds-segmented { display: inline-flex; background: var(--surface-subtle, #f4f6f8); border: 1px solid var(--hairline, #d8dee4); border-radius: var(--radius-md, 8px); padding: 3px; gap: 2px; font-family: var(--font-ui, 'Cabin', sans-serif); } .ds-seg-btn { border: 0; background: transparent; color: var(--ink-secondary, #4a5562); font-size: 13px; font-weight: 600; padding: 5px 11px; border-radius: 6px; cursor: pointer; transition: background-color 140ms ease-out, color 140ms ease-out, box-shadow 140ms ease-out; } .ds-seg-btn:hover { color: var(--ink-primary, #141c26); } .ds-seg-btn.ds-is-active { background: var(--surface, #ffffff); color: var(--ink-primary, #141c26); box-shadow: 0 1px 2px rgba(20, 28, 38, 0.1); } .ds-seg-btn:focus-visible { outline: 2px solid var(--orange-btn, #c84b0e); outline-offset: 2px; }"
+    },
+    {
+      "name": "Command Input",
+      "kind": "input",
+      "refersTo": "input-command",
+      "description": "Single-line text utterance field embedded in the floating voice bar.",
+      "html": "<input type=\"text\" class=\"ds-cmd-input\" placeholder='Say or type a command... (e.g. \"walk forward\")'>",
+      "css": ".ds-cmd-input { width: 320px; max-width: 100%; height: 38px; border: 1px solid var(--hairline-strong, #c5ced7); border-radius: var(--radius-md, 8px); padding: 0 12px; background: var(--surface, #ffffff); color: var(--ink-primary, #141c26); font-family: var(--font-ui, 'Cabin', sans-serif); font-size: 13.5px; caret-color: var(--orange-btn, #c84b0e); } .ds-cmd-input::placeholder { color: var(--ink-muted, #5c6773); } .ds-cmd-input:focus-visible { outline: 2px solid var(--orange-btn, #c84b0e); outline-offset: 2px; }"
+    },
+    {
+      "name": "Skill Policy Chips",
+      "kind": "chip",
+      "refersTo": "chip-skill",
+      "description": "Compact pill triggers for loaded ONNX policies; active policy takes orange tint and preview skills use a dashed border.",
+      "html": "<div class=\"ds-skills-row\"><button type=\"button\" class=\"ds-skill-chip ds-is-active\">walk</button><button type=\"button\" class=\"ds-skill-chip\">greeting-bow</button><button type=\"button\" class=\"ds-skill-chip ds-is-preview\">owl-look (SIM)</button></div>",
+      "css": ".ds-skills-row { display: inline-flex; flex-wrap: wrap; gap: 5px; font-family: var(--font-ui, 'Cabin', sans-serif); } .ds-skill-chip { border: 1px solid var(--hairline-strong, #c5ced7); border-radius: 999px; background: var(--surface, #ffffff); color: var(--ink-primary, #141c26); padding: 2px 9px; font-size: 12px; font-weight: 600; cursor: pointer; transition: background-color 120ms ease-out, border-color 120ms ease-out; } .ds-skill-chip:hover { background: var(--surface-subtle, #f4f6f8); border-color: #9aa7b6; } .ds-skill-chip.ds-is-active { background: var(--orange-tint, #fef1ea); border-color: var(--orange-accent, #e85d1a); color: var(--orange-btn, #c84b0e); } .ds-skill-chip.ds-is-preview { border-style: dashed; } .ds-skill-chip:focus-visible { outline: 2px solid var(--orange-btn, #c84b0e); outline-offset: 2px; }"
+    },
+    {
+      "name": "Fail-Closed REC Indicator",
+      "kind": "custom",
+      "refersTo": "pill-rec-live",
+      "description": "Always-visible recording LED pill communicating idle, active recording, or fail-closed fault.",
+      "html": "<div class=\"ds-rec-group\"><span class=\"ds-rec-pill ds-is-live\"><span class=\"ds-rec-dot\"></span><span>REC</span></span><span class=\"ds-rec-pill\"><span class=\"ds-rec-dot\"></span><span>OFF</span></span></div>",
+      "css": ".ds-rec-group { display: inline-flex; gap: 8px; font-family: var(--font-ui, 'Cabin', sans-serif); } .ds-rec-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 12.5px; font-weight: 700; letter-spacing: 0.03em; border: 1px solid var(--hairline, #d8dee4); background: var(--surface-subtle, #f4f6f8); color: var(--ink-secondary, #4a5562); } .ds-rec-dot { width: 7px; height: 7px; border-radius: 50%; background: #8c96a3; } .ds-rec-pill.ds-is-live { background: var(--crimson-tint, #fdf0f0); border-color: var(--crimson-border, #f3c4c4); color: var(--crimson, #c92a2a); } .ds-rec-pill.ds-is-live .ds-rec-dot { background: var(--crimson, #c92a2a); animation: ds-pulse-dot 1.4s ease-in-out infinite; } @keyframes ds-pulse-dot { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }"
+    },
+    {
+      "name": "Left Studio Rail Navigation",
+      "kind": "nav",
+      "refersTo": "rail-nav-item-active",
+      "description": "Deep slate-blue icon+label navigation tabs switching the right drawer between Stage, Skills, Safety, and Audit.",
+      "html": "<nav class=\"ds-rail\"><button type=\"button\" class=\"ds-rail-btn ds-is-active\"><svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1v-9.5Z\"/></svg><span>Stage</span></button><button type=\"button\" class=\"ds-rail-btn\"><svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 3 5 6v5.5c0 4.5 3 8.2 7 9.5 4-1.3 7-5 7-9.5V6l-7-3Z\"/></svg><span>Safety</span></button></nav>",
+      "css": ".ds-rail { display: inline-flex; flex-direction: column; gap: 6px; padding: 10px 7px; background: var(--rail-bg, #273444); border-radius: 10px; font-family: var(--font-ui, 'Cabin', sans-serif); } .ds-rail-btn { width: 56px; min-height: 58px; border: 0; border-radius: 10px; background: transparent; color: var(--rail-fg, #cbd5e1); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; cursor: pointer; padding: 6px 4px; font-size: 11px; font-weight: 500; transition: background-color 140ms ease-out, color 140ms ease-out; } .ds-rail-btn:hover { background: rgba(255, 255, 255, 0.08); color: #ffffff; } .ds-rail-btn.ds-is-active { background: var(--rail-bg-active, #364659); color: #ffffff; } .ds-rail-btn.ds-is-active svg { color: #f38850; } .ds-rail-btn:focus-visible { outline: 2px solid var(--orange-btn, #c84b0e); outline-offset: 2px; }"
+    },
+    {
+      "name": "8x8 ToF Depth Readout",
+      "kind": "custom",
+      "refersTo": "tof-readout",
+      "description": "Crisp, un-blurred 8x8 VL53L5CX depth grid on a deep slate canvas with a centered tabular clearance badge.",
+      "html": "<div class=\"ds-tof-wrap\"><div class=\"ds-tof-grid\"><div class=\"ds-tof-cell\"></div><div class=\"ds-tof-cell\"></div><div class=\"ds-tof-cell ds-near\"></div><div class=\"ds-tof-cell ds-near\"></div><div class=\"ds-tof-cell\"></div><div class=\"ds-tof-cell ds-mid\"></div><div class=\"ds-tof-cell ds-near\"></div><div class=\"ds-tof-cell ds-near\"></div><div class=\"ds-tof-cell\"></div><div class=\"ds-tof-cell ds-mid\"></div><div class=\"ds-tof-cell ds-near\"></div><div class=\"ds-tof-cell ds-mid\"></div><div class=\"ds-tof-cell\"></div><div class=\"ds-tof-cell\"></div><div class=\"ds-tof-cell\"></div><div class=\"ds-tof-cell\"></div></div><div class=\"ds-tof-badge\">123 mm</div></div>",
+      "css": ".ds-tof-wrap { position: relative; width: 226px; height: 182px; padding: 6px; border-radius: var(--radius-md, 8px); overflow: hidden; background: var(--tof-bg, #263547); border: 1px solid #1e2a38; font-family: var(--font-ui, 'Cabin', sans-serif); } .ds-tof-grid { width: 100%; height: 100%; display: grid; grid-template-columns: repeat(4, 1fr); grid-template-rows: repeat(4, 1fr); } .ds-tof-cell { border-right: 1px solid var(--tof-line, rgba(186, 206, 228, 0.16)); border-bottom: 1px solid var(--tof-line, rgba(186, 206, 228, 0.16)); } .ds-tof-cell.ds-near { background: rgba(248, 250, 252, 0.88); } .ds-tof-cell.ds-mid { background: rgba(226, 234, 244, 0.45); } .ds-tof-badge { position: absolute; left: 52%; top: 52%; transform: translate(-18%, -50%); background: var(--surface, #ffffff); color: var(--ink-primary, #141c26); border-radius: 5px; padding: 3px 9px; font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28); white-space: nowrap; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Daylight Model Studio",
+    "overview": "Microduck Live treats robotics telemetry like a bright industrial-design bench rather than a dark sci-fi cockpit. The live 3D robot sits on a luminous mineral-stone cyclorama framed by a deep slate-blue navigation rail and crisp white instrument chrome. Every panel, border, and numeric readout exists to make robot posture, active voice backend, and safety envelope unmistakably legible at a glance during live demos and policy testing.\n\nColor carries strict operational meaning. Neutrals stay quiet so two calibrated signal hues—burnished signal orange for voice interaction and slow-zone cues, and safety crimson for E-STOP, live recording, and hard-stop limits—register immediately without competing for attention. The system explicitly rejects dark neon-grid dashboards, frosted-glass floating clutter, and decorative animation.",
+    "keyCharacteristics": [
+      "Stage-first framing: A seamless light cyclorama dominates the viewport (~72% width on desktop) while chrome stays pinned to slim outer edges.",
+      "High-contrast daylight chrome: Pure white top bar and right telemetry drawer divided by 1 px cool-stone hairlines, anchored by a single deep slate-blue left rail.",
+      "Safety-coded color grammar: Signal orange marks interactive voice controls and the 450 mm SLOW envelope; safety crimson is reserved strictly for E-STOP, active REC state, faults/blocks, and the 220 mm STOP envelope.",
+      "Tabular instrument typography: A single humanist sans family (Cabin) handles UI labels and live readouts with tabular-nums alignment so streaming values never jitter.",
+      "Honest labeling: Simulation-only preview skills, deterministic local intent vs. cloud Gemini routing, and fail-closed REC faults carry explicit, non-dismissible visual cues."
+    ],
+    "rules": [
+      {
+        "name": "The Two-Signal Rule",
+        "body": "Signal orange (signal-orange-btn / signal-orange) belongs exclusively to interactive voice controls, active selection highlights, and the 450 mm SLOW envelope. Safety crimson (safety-crimson) belongs exclusively to E-STOP, live recording/listening, hard-stop limits, and fault/block states. Never introduce decorative accent colors.",
+        "section": "colors"
+      },
+      {
+        "name": "The Contrast-First Orange Rule",
+        "body": "Use signal-orange (#e85d1a) for fills without text (switch tracks, slider fills, strokes, 3D floor arcs) and signal-orange-btn (#c84b0e) whenever orange carries text or acts as a text color on light surfaces.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Instrument Rule",
+        "body": "Every live numeric readout—session timer, Hz/posture status pill, obstacle distance, 3D clearance callout, ToF badge, and motion telemetry (vx, ωz, Tilt, MG peak)—must set font-variant-numeric: tabular-nums so streaming 50 Hz updates never shift column edges.",
+        "section": "typography"
+      },
+      {
+        "name": "The Single-Family Discipline",
+        "body": "Do not load a second display or monospace typeface; establish hierarchy through weight (400 / 600 / 700), size steps (11 px to 21 px), and ink contrast (ink-primary vs. ink-secondary vs. ink-muted).",
+        "section": "typography"
+      },
+      {
+        "name": "The Unobstructed Stage Rule",
+        "body": "Keep all persistent controls docked to the outer rail, top bar, right drawer, or single bottom voice strip. Never stack floating telemetry cards over the center of the 3D robot or floor arcs; the only center-stage overlay is the compact projected obstacle clearance tag (stage-dist-tag).",
+        "section": "layout"
+      },
+      {
+        "name": "The Flat-Chrome Rule",
+        "body": "Docked panels, cards, inputs, and buttons sit flat at rest. Reserve drop shadows exclusively for elements floating over the 3D stage or active segmented thumbs.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do keep REC, active backend (Local Intent vs. Gemini), posture/Hz status, and E-STOP permanently visible in the top bar without requiring drawer switching.",
+      "Do use signal-orange-btn (#c84b0e) rather than raw signal-orange (#e85d1a) whenever orange carries text or renders as text on white or tinted backgrounds.",
+      "Do apply font-variant-numeric: tabular-nums to every streaming metric, timer, and millimeter readout.",
+      "Do render every unapproved simulation skill with a dashed chip border and an explicit UNAPPROVED · SIM ONLY caution badge.",
+      "Do separate docked studio surfaces with 1px solid #d8dee4 hairlines and keep them flat, reserving shadows for stage-floating bars and callouts."
+    ],
+    "donts": [
+      "Don't introduce dark-mode cockpit themes, neon grids, or frosted-glass (backdrop-filter) overlays over the daylight mineral-stone stage.",
+      "Don't use safety-crimson (#c92a2a) for non-safety actions or decorative highlights; crimson must remain an unambiguous emergency, recording, or hard-stop signal.",
+      "Don't inject HTML strings via innerHTML for audit entries, skills, or telemetry—construct all dynamic DOM nodes with document.createElement and textContent.",
+      "Don't hide fail-closed REC faults or latching E-STOP banners behind dismissible toasts; E-STOP clears only through explicit operator-name reset.",
+      "Don't add extra display fonts, emoji icons, or decorative eyebrows above panel headings; stay within Cabin and custom inline stroke SVGs."
+    ]
+  }
+}

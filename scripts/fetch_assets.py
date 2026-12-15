@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -57,7 +58,30 @@ REQUIRED_FILES = (
 MAX_COMPRESSED_BYTES = 200 * 1024 * 1024  # 200 MiB
 MAX_UNCOMPRESSED_BYTES = 500 * 1024 * 1024  # 500 MiB
 MAX_MEMBER_BYTES = 100 * 1024 * 1024  # 100 MiB
+MAX_UI_ASSET_BYTES = 10 * 1024 * 1024  # 10 MiB
 _READ_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+
+THREEJS_VERSION = "0.170.0"
+THREEJS_ASSETS: dict[str, tuple[str, str]] = {
+    "three.module.min.js": (
+        f"https://cdn.jsdelivr.net/npm/three@{THREEJS_VERSION}/build/three.module.min.js",
+        "08fd7545d13d2c7fb65ab691530a802dafefd638596501854f267d0fb13c39e7",
+    ),
+    "OrbitControls.js": (
+        f"https://cdn.jsdelivr.net/npm/three@{THREEJS_VERSION}/examples/jsm/controls/OrbitControls.js",
+        "80efaadea4f8a636a65fb0bd08bfef62f3d93a0bb94e2e7500f23176c5c07f4e",
+    ),
+    "LICENSE": (
+        f"https://cdn.jsdelivr.net/npm/three@{THREEJS_VERSION}/LICENSE",
+        "4c40a1ef62450b857c3b2aaf294936304cd552d965fbcd9d32d4c5bcf4ba4454",
+    ),
+}
+UI_FONT_ASSETS: dict[str, tuple[str, str]] = {
+    "cabin-latin-var.woff2": (
+        "https://fonts.gstatic.com/s/cabin/v35/u-4i0qWljRw-PfU81xCKCpdpbgZJl6Xvqdns.woff2",
+        "f51448b0b7f024d139fb7598d21b4e06e8174268ac93fc26cc2d4196144cb672",
+    ),
+}
 
 
 def default_assets_dir(repo_root: Path | None = None) -> Path:
@@ -347,15 +371,70 @@ def fetch_assets(
     return robot_dir
 
 
+def default_threejs_dir(repo_root: Path | None = None) -> Path:
+    root = repo_root or Path(__file__).resolve().parents[1]
+    return root / "assets_cache" / f"threejs_{THREEJS_VERSION}"
+
+
+def default_fonts_dir(repo_root: Path | None = None) -> Path:
+    root = repo_root or Path(__file__).resolve().parents[1]
+    return root / "assets_cache" / "fonts"
+
+
+def _fetch_verified_file(url: str, expected_sha256: str, dst: Path, *, force: bool = False) -> Path:
+    if (
+        not force
+        and not dst.is_symlink()
+        and dst.is_file()
+        and hashlib.sha256(dst.read_bytes()).hexdigest() == expected_sha256
+    ):
+        return dst
+    _validate_https_url(url)
+    req = urllib.request.Request(url, headers={"User-Agent": "microduck-on-tpu/0.1"})
+    with _open_https(req, timeout_s=60.0) as resp:
+        raw = _read_bounded(resp, MAX_UI_ASSET_BYTES, label=dst.name)
+    actual = hashlib.sha256(raw).hexdigest()
+    if actual != expected_sha256:
+        raise ValueError(
+            f"SHA-256 mismatch for {dst.name} from {url}: expected {expected_sha256}, got {actual}."
+        )
+    _write_file_atomic(dst, raw)
+    return dst
+
+
+def fetch_threejs_assets(
+    *,
+    threejs_dir: Path | None = None,
+    fonts_dir: Path | None = None,
+    force: bool = False,
+) -> tuple[Path, Path]:
+    """Download pinned Three.js ES modules and OFL Cabin UI font with SHA-256 verification."""
+    t_dir = Path(os.path.abspath(threejs_dir)) if threejs_dir is not None else default_threejs_dir()
+    f_dir = Path(os.path.abspath(fonts_dir)) if fonts_dir is not None else default_fonts_dir()
+    for fname, (url, sha) in THREEJS_ASSETS.items():
+        _fetch_verified_file(url, sha, t_dir / fname, force=force)
+    for fname, (url, sha) in UI_FONT_ASSETS.items():
+        _fetch_verified_file(url, sha, f_dir / fname, force=force)
+    return t_dir, f_dir
+
+
 def main(argv: list[str] | None = None) -> Path:
     parser = argparse.ArgumentParser(description="Fetch pinned Dec-2026 Microduck MJCF/STL assets.")
     parser.add_argument("--dest", type=Path, default=None, help="Target robot/microduck directory.")
     parser.add_argument("--from-local", type=Path, default=None, help="Copy from a local microduck_rl checkout.")
     parser.add_argument("--url", type=str, default=MICRODUCK_RL_TARBALL_URL)
     parser.add_argument("--force", action="store_true", help="Re-fetch even if already present.")
+    parser.add_argument(
+        "--with-threejs",
+        action="store_true",
+        help="Also fetch pinned Three.js ES modules and OFL Cabin UI font into assets_cache/.",
+    )
     args = parser.parse_args(argv)
     out = fetch_assets(dest=args.dest, from_local=args.from_local, url=args.url, force=args.force)
     print(f"[fetch_assets] ready: {out}", flush=True)
+    if args.with_threejs:
+        t_dir, f_dir = fetch_threejs_assets(force=args.force)
+        print(f"[fetch_assets] threejs ready: {t_dir} (fonts: {f_dir})", flush=True)
     return out
 
 

@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Microduck Live</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script type="importmap" nonce="__CSP_NONCE__">
+    {
+      "imports": {
+        "three": "/vendor/three.module.min.js",
+        "three/addons/": "/vendor/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="studio-shell" id="studio-shell">
+    <!-- Slim deep slate-blue left icon rail -->
+    <aside class="left-rail" aria-label="Console navigation">
+      <div class="rail-brand" title="Microduck Live">
+        <svg class="brand-mark" viewBox="0 0 40 36" width="36" height="32" aria-hidden="true">
+          <path d="M9 21c0-6.5 4.8-12 11.5-12 4.6 0 7.9 2.3 9.3 5.2l5.2 1.2c.8.2.9 1.3.1 1.7l-4.5 2c-.6 5.6-5.2 9.9-11.2 9.9C13.3 29 9 25.9 9 21Z" fill="#FFFFFF"/>
+          <path d="M29.6 14.3l5.3 1.1c.8.2.9 1.3.1 1.7l-4.6 2.1c-.4-1.7-.6-3.3-.8-4.9Z" fill="#E85D1A"/>
+          <path d="M16.5 29.2l-2.6 3.8h5.5m3.5-3.8l2.2 3.8h4.5" stroke="#E85D1A" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+          <circle cx="24.2" cy="15.2" r="2.1" fill="#273444"/>
+        </svg>
+      </div>
+      <div class="rail-sep" aria-hidden="true"></div>
+      <nav class="rail-nav" aria-label="Drawer panels">
+        <button type="button" class="rail-btn is-active" data-tab="stage" aria-pressed="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1v-9.5Z"/>
+          </svg>
+          <span>Stage</span>
+        </button>
+        <button type="button" class="rail-btn" data-tab="skills" aria-pressed="false">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z"/>
+          </svg>
+          <span>Skills</span>
+        </button>
+        <button type="button" class="rail-btn" data-tab="safety" aria-pressed="false">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3 5 6v5.5c0 4.5 3 8.2 7 9.5 4-1.3 7-5 7-9.5V6l-7-3Z"/>
+          </svg>
+          <span>Safety</span>
+        </button>
+        <button type="button" class="rail-btn" data-tab="audit" aria-pressed="false">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="5" y="4" width="14" height="17" rx="2"/>
+            <path d="M9 2h6v3H9zM9 10h6M9 14h6M9 18h4"/>
+          </svg>
+          <span>Audit</span>
+        </button>
+      </nav>
+      <button type="button" class="rail-btn rail-settings" data-tab="settings" aria-pressed="false" title="Audio & renderer settings" aria-label="Settings">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3h.1a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1Z"/>
+        </svg>
+      </button>
+    </aside>
+
+    <!-- Crisp white top bar -->
+    <header class="top-bar">
+      <div class="top-left">
+        <h1 class="app-title">Microduck Live</h1>
+        <div class="segmented" role="group" aria-label="Voice backend">
+          <button type="button" class="seg-btn is-active" id="btn-backend-local" data-backend="local_intent">Local Intent</button>
+          <button type="button" class="seg-btn" id="btn-backend-gemini" data-backend="gemini_genai">Gemini</button>
+        </div>
+      </div>
+
+      <div class="top-center" aria-live="polite">
+        <span class="rec-pill is-off" id="rec-pill">
+          <span class="rec-dot" aria-hidden="true"></span>
+          <span id="rec-label">OFF</span>
+        </span>
+        <span class="session-timer" id="session-timer">00:00 / 02:00</span>
+        <span class="topbar-sep" aria-hidden="true"></span>
+        <span class="status-pill" id="status-pill">50 Hz · standing</span>
+      </div>
+
+      <div class="top-right">
+        <button type="button" class="btn-outline" id="btn-reset" title="Reset simulated Microduck to STAND">Reset</button>
+        <button type="button" class="btn-estop" id="btn-estop" title="Latching local emergency stop (Esc)">E-STOP</button>
+      </div>
+    </header>
+
+    <!-- Central mineral-stone 3D stage -->
+    <main class="stage-viewport" id="stage-viewport">
+      <canvas class="stage-canvas" id="stage-canvas" aria-label="Live 3D Microduck simulation"></canvas>
+
+      <!-- Floating camera preset pill -->
+      <div class="camera-presets" role="group" aria-label="Camera presets">
+        <button type="button" class="cam-btn is-active" data-cam="follow">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <rect x="2.5" y="5" width="10.5" height="10" rx="2"/>
+            <path d="m13 8.5 4.5-2.5v8L13 11.5"/>
+          </svg>
+          <span>Follow</span>
+        </button>
+        <button type="button" class="cam-btn" data-cam="front">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <rect x="3" y="4.5" width="14" height="11" rx="2"/>
+            <circle cx="10" cy="10" r="2.2"/>
+          </svg>
+          <span>Front</span>
+        </button>
+        <button type="button" class="cam-btn" data-cam="side">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <rect x="3" y="4.5" width="14" height="11" rx="2"/>
+            <path d="M8 10h4m0 0-1.5-1.5M12 10l-1.5 1.5"/>
+          </svg>
+          <span>Side</span>
+        </button>
+        <button type="button" class="cam-btn" data-cam="orbit">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16.5 10c0 2.2-2.9 4-6.5 4s-6.5-1.8-6.5-4c0-1.4 1.2-2.7 3-3.4"/>
+            <path d="M13.5 6.6c1.8.7 3 2 3 3.4"/>
+            <path d="M12.2 12.6 10 14l2.2 1.4"/>
+            <path d="M10 3.2v13.6"/>
+          </svg>
+          <span>Orbit</span>
+        </button>
+      </div>
+
+      <!-- Compact live overlay badge (shown only on E-STOP latch or fault/connection warning) -->
+      <div class="stage-alert is-hidden" id="stage-alert" role="alert">
+        <div class="stage-alert-text" id="stage-alert-text"></div>
+        <div class="estop-reset-row is-hidden" id="estop-reset-row">
+          <input type="text" id="estop-operator" class="estop-op-input" placeholder="Operator name" maxlength="64" autocomplete="off">
+          <button type="button" class="btn-outline btn-sm" id="btn-clear-estop">Clear E-STOP</button>
+        </div>
+      </div>
+
+      <!-- Dynamic 3D projection callout for live obstacle clearance -->
+      <div class="stage-dist-tag is-hidden" id="stage-dist-tag">224 mm</div>
+
+      <!-- Floating bottom white voice & command bar -->
+      <section class="voice-bar" aria-label="Voice and text command bar">
+        <div class="voice-controls">
+          <button type="button" class="btn-ptt" id="btn-ptt">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="7" y="2.5" width="6" height="9.5" rx="3"/>
+              <path d="M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.8M7.5 17.8h5"/>
+            </svg>
+            <span id="ptt-label">Push to Talk</span>
+          </button>
+
+          <button type="button" class="wake-pill" id="btn-wake" aria-pressed="false" title="Continuous Web Speech wake listener for 'Hey duck'">
+            <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+            <span>Hey duck</span>
+          </button>
+
+          <form class="cmd-form" id="cmd-form" autocomplete="off">
+            <label class="sr-only" for="cmd-input">Voice or text command</label>
+            <input
+              type="text"
+              id="cmd-input"
+              class="cmd-input"
+              placeholder='Say or type a command... (e.g. "walk forward")'
+              maxlength="400"
+            >
+          </form>
+
+          <div class="quick-actions" role="group" aria-label="Quick commands">
+            <button type="button" class="btn-quick" data-cmd="walk forward">Walk</button>
+            <button type="button" class="btn-quick" data-skill="greeting-bow">Bow</button>
+            <button type="button" class="btn-quick" data-cmd="turn left">Turn L</button>
+            <button type="button" class="btn-quick" data-op="stop">Stop</button>
+          </div>
+        </div>
+        <div class="last-caption" id="last-caption" aria-live="polite">Last: Ready — press Push to Talk or type a command</div>
+      </section>
+    </main>
+
+    <!-- Docked white right drawer -->
+    <aside class="right-drawer" id="right-drawer" aria-label="Telemetry and control">
+      <div class="drawer-header">
+        <h2 class="drawer-title" id="drawer-title">Telemetry &amp; Control</h2>
+        <div class="drawer-subtitle" id="drawer-subtitle">Microduck-01</div>
+      </div>
+
+      <!-- STAGE PANEL (default 1:1 overview) -->
+      <div class="drawer-panel" id="panel-stage">
+        <section class="drawer-sec">
+          <div class="sec-head">
+            <h3 class="sec-title">8×8 ToF</h3>
+            <span class="sec-meta" id="tof-zone-label">Clear</span>
+          </div>
+          <div class="tof-wrap">
+            <div class="tof-grid" id="tof-grid" role="img" aria-label="8 by 8 time of flight depth sensor matrix"></div>
+            <div class="tof-badge" id="tof-badge">Clear</div>
+          </div>
+        </section>
+
+        <section class="drawer-sec">
+          <div class="sec-head">
+            <h3 class="sec-title">Obstacle</h3>
+          </div>
+          <div class="obstacle-row">
+            <button type="button" class="toggle-switch is-on" id="btn-obstacle-toggle" role="switch" aria-checked="true" aria-label="Enable obstacle">
+              <span class="switch-thumb"></span>
+            </button>
+            <input type="range" id="obstacle-slider" class="range-slider" min="0.25" max="1.50" step="0.01" value="0.58" aria-label="Obstacle distance in meters">
+            <span class="obs-val" id="obstacle-val">0.58 m</span>
+          </div>
+        </section>
+
+        <section class="drawer-sec">
+          <h3 class="sec-title">Motion</h3>
+          <dl class="motion-table">
+            <div class="motion-row"><dt>vx</dt><dd id="m-vx">0.00 m/s</dd></div>
+            <div class="motion-row"><dt>ωz</dt><dd id="m-wz">0.00 rad/s</dd></div>
+            <div class="motion-row"><dt>Tilt</dt><dd id="m-tilt">0.0°</dd></div>
+            <div class="motion-row"><dt>MG peak</dt><dd id="m-mg">0.00 A</dd></div>
+          </dl>
+        </section>
+
+        <section class="drawer-sec">
+          <div class="sec-head">
+            <h3 class="sec-title">Skills</h3>
+            <span class="sim-only-tag is-hidden" id="preview-warning-tag">UNAPPROVED · SIM ONLY</span>
+          </div>
+          <div class="skills-chips" id="skills-chips"></div>
+        </section>
+
+        <section class="drawer-sec drawer-sec-audit">
+          <h3 class="sec-title">Audit</h3>
+          <ul class="audit-list" id="audit-list-compact"></ul>
+        </section>
+      </div>
+
+      <!-- SKILLS PANEL -->
+      <div class="drawer-panel is-hidden" id="panel-skills">
+        <p class="panel-note" id="skills-panel-note">Click any loaded ONNX skill to dispatch through SafetySupervisor.</p>
+        <div class="skill-cards" id="skills-detail-list"></div>
+      </div>
+
+      <!-- SAFETY PANEL -->
+      <div class="drawer-panel is-hidden" id="panel-safety">
+        <section class="drawer-sec">
+          <h3 class="sec-title">Fail-Closed REC LED</h3>
+          <p class="panel-note">Inject a recording-indicator fault to verify zero audio or text reaches the backend.</p>
+          <div class="setting-row">
+            <span>Simulate LED fault</span>
+            <button type="button" class="toggle-switch" id="btn-led-fault" role="switch" aria-checked="false" aria-label="Simulate REC LED fault">
+              <span class="switch-thumb"></span>
+            </button>
+          </div>
+        </section>
+        <section class="drawer-sec">
+          <h3 class="sec-title">Onboard Supervisor Bounds</h3>
+          <dl class="motion-table" id="safety-bounds-table"></dl>
+        </section>
+        <section class="drawer-sec">
+          <h3 class="sec-title">Active Backend Disclosure</h3>
+          <p class="panel-note" id="backend-disclosure"></p>
+        </section>
+      </div>
+
+      <!-- AUDIT PANEL -->
+      <div class="drawer-panel is-hidden" id="panel-audit">
+        <p class="panel-note">Live tool-call and safety supervisor events (newest first).</p>
+        <ul class="audit-list audit-list-full" id="audit-list-full"></ul>
+      </div>
+
+      <!-- SETTINGS PANEL -->
+      <div class="drawer-panel is-hidden" id="panel-settings">
+        <section class="drawer-sec">
+          <h3 class="sec-title">Voice &amp; Audio</h3>
+          <div class="setting-row">
+            <span>Spoken replies (TTS)</span>
+            <button type="button" class="toggle-switch" id="btn-tts-toggle" role="switch" aria-checked="false" aria-label="Enable spoken replies">
+              <span class="switch-thumb"></span>
+            </button>
+          </div>
+          <div class="setting-row">
+            <span>Attach viewport snapshot (Gemini)</span>
+            <button type="button" class="toggle-switch" id="btn-snap-toggle" role="switch" aria-checked="false" aria-label="Attach viewport snapshot">
+              <span class="switch-thumb"></span>
+            </button>
+          </div>
+        </section>
+        <section class="drawer-sec">
+          <h3 class="sec-title">Viewport Renderer</h3>
+          <div class="segmented segmented-full" role="group" aria-label="Renderer mode">
+            <button type="button" class="seg-btn is-active" id="btn-render-webgl" data-renderer="webgl">Three.js WebGL2</button>
+            <button type="button" class="seg-btn" id="btn-render-mjpeg" data-renderer="mjpeg">Server MJPEG</button>
+          </div>
+          <p class="panel-note" id="renderer-note">Browser GPU renders 39 MuJoCo meshes at 60 fps from streamed 17-body poses.</p>
+        </section>
+        <section class="drawer-sec">
+          <h3 class="sec-title">Session</h3>
+          <button type="button" class="btn-outline btn-full" id="btn-close-session">Close Voice Session (REC Off)</button>
+        </section>
+      </div>
+    </aside>
+  </div>
+
+  <script type="module" nonce="__CSP_NONCE__" src="/static/app.js"></script>
+</body>
+</html>

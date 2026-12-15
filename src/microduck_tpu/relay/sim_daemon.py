@@ -115,6 +115,15 @@ class SimRobotDaemon:
     def disable(self) -> None:
         self.client.set_torque(False)
 
+    def reset_state(self) -> None:
+        """Reset daemon rollout buffers and active skill without clearing a latched E-STOP."""
+        self._last_action[:] = 0.0
+        self._prev_vel[:] = 0.0
+        self._step = 0
+        self.last_tof = None
+        self.last_posture = "unknown"
+        self.supervisor.reset_commands()
+
     def tick(self) -> DaemonTick:
         sensor = self.client.read()
         if self._step % self.tof_every_n_ticks == 0:
@@ -181,6 +190,8 @@ class BamDuckBodyServer:
         variant: str = "groundcontact",
         assets_dir: str | Path | None = None,
         obstacle_x_m: float | None = None,
+        enable_obstacle_geom: bool = False,
+        obstacle_half_size: tuple[float, float, float] = (0.04, 0.25, 0.16),
         step_on_write: bool = True,
         seed: int = 0,
         offscreen_size: tuple[int, int] | None = None,
@@ -195,21 +206,38 @@ class BamDuckBodyServer:
         self.step_on_write = bool(step_on_write)
         self.rng = np.random.default_rng(seed)
 
+        if len(obstacle_half_size) != 3 or any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) <= 0.0
+            for v in obstacle_half_size
+        ):
+            raise ValueError(f"obstacle_half_size must be 3 positive finite numbers, got {obstacle_half_size!r}.")
+        self._obstacle_half_size = tuple(float(v) for v in obstacle_half_size)
+        self._obstacle_x_m: float | None = None
+
         spec_hook: Callable[[Any], None] | None = None
-        if obstacle_x_m is not None:
-            obs_x = float(obstacle_x_m)
-            if isinstance(obstacle_x_m, bool) or not math.isfinite(obs_x):
-                raise ValueError(f"obstacle_x_m must be finite, got {obstacle_x_m!r}.")
+        if obstacle_x_m is not None or enable_obstacle_geom:
+            if obstacle_x_m is not None:
+                obs_x = float(obstacle_x_m)
+                if isinstance(obstacle_x_m, bool) or not math.isfinite(obs_x):
+                    raise ValueError(f"obstacle_x_m must be finite, got {obstacle_x_m!r}.")
+                self._obstacle_x_m = obs_x
+            hx, hy, hz = self._obstacle_half_size
+            init_x = self._obstacle_x_m
 
             def _add_obstacle(spec: Any) -> None:
                 box = spec.worldbody.add_geom()
                 box.name = "sim_obstacle"
                 box.type = mujoco.mjtGeom.mjGEOM_BOX
-                box.pos = [obs_x, 0.0, 0.16]
-                box.size = [0.04, 0.25, 0.16]
+                box.size = [hx, hy, hz]
                 box.rgba = [0.88, 0.32, 0.24, 1.0]
-                box.contype = 1
-                box.conaffinity = 1
+                if init_x is not None:
+                    box.pos = [init_x, 0.0, hz]
+                    box.contype = 1
+                    box.conaffinity = 1
+                else:
+                    box.pos = [0.0, 0.0, -5.0]
+                    box.contype = 0
+                    box.conaffinity = 0
 
             spec_hook = _add_obstacle
 
@@ -235,7 +263,12 @@ class BamDuckBodyServer:
         self.tof_site = int(mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, L.TOF_SITE))
         if self.tof_site < 0:
             raise ValueError(f"Required ToF site {L.TOF_SITE!r} missing from Microduck model.")
+        self.obstacle_geom_id = int(
+            mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "sim_obstacle")
+        )
         self._tof_dirs = self._build_tof_dirs()
+        self._mg_mask = np.array([m == L.METAL_GEAR_MOTOR for m in self.bam.motor_names], dtype=bool)
+        self._mg_peak_a = 0.0
         self.lock = threading.Lock()
         self.torque_on = False
         self.kp = 200.0
@@ -367,7 +400,7 @@ class BamDuckBodyServer:
                     prev_act = self.data.qfrc_actuator[dofs]
                     pos = self.data.qpos[self.layout.actuated_qpos_adr]
                     vel = self.data.qvel[dofs]
-                    tau, fl, damp, _ = drive_numpy(
+                    tau, fl, damp, i_supply = drive_numpy(
                         self.bam, held, pos, vel, ext, prev_act, self.prev_motor_torque,
                         self.vin, kp_scale=self.kp / 200.0, vin_drop_gain=self.vin_drop_gain,
                     )
@@ -375,10 +408,85 @@ class BamDuckBodyServer:
                     self.model.dof_damping[dofs] = damp
                     self.data.ctrl[: L.N_JOINTS] = tau
                     self.prev_motor_torque = tau.copy()
+                    if np.any(self._mg_mask):
+                        cur_mg = float(np.max(np.abs(i_supply[self._mg_mask])))
+                        if math.isfinite(cur_mg):
+                            self._mg_peak_a = max(self._mg_peak_a, cur_mg)
                 else:
                     self.data.ctrl[: L.N_JOINTS] = 0.0
                     self.prev_motor_torque[:] = 0.0
                 mj.mj_step(self.model, self.data)
+
+    def reset(self) -> None:
+        """Reset MuJoCo state, actuator delay buffer, and peak current to STAND."""
+        mj = self._mj
+        with self.lock:
+            mj.mj_resetData(self.model, self.data)
+            self.data.qpos[:] = self.model.key_qpos[self.layout.keyframes["STAND"]]
+            self.data.qvel[:] = 0.0
+            self.data.ctrl[:] = 0.0
+            self.data.time = 0.0
+            self.targets[:] = self.data.qpos[self.layout.actuated_qpos_adr]
+            self.delay.reset(self.targets)
+            self.prev_motor_torque[:] = 0.0
+            self._mg_peak_a = 0.0
+            mj.mj_forward(self.model, self.data)
+
+    def set_obstacle(self, x_m: float | None) -> None:
+        """Move or hide the pre-compiled ``sim_obstacle`` geom without recompiling."""
+        if self.obstacle_geom_id < 0:
+            raise RuntimeError(
+                "sim_obstacle geom was not compiled into this model; pass enable_obstacle_geom=True."
+            )
+        if x_m is not None:
+            if isinstance(x_m, bool) or not isinstance(x_m, (int, float)) or not math.isfinite(float(x_m)):
+                raise ValueError(f"obstacle x_m must be finite or None, got {x_m!r}.")
+            new_x: float | None = float(x_m)
+        else:
+            new_x = None
+        mj = self._mj
+        gid = self.obstacle_geom_id
+        hz = self._obstacle_half_size[2]
+        with self.lock:
+            self._obstacle_x_m = new_x
+            if new_x is None:
+                self.model.geom_pos[gid] = [0.0, 0.0, -5.0]
+                self.model.geom_contype[gid] = 0
+                self.model.geom_conaffinity[gid] = 0
+            else:
+                self.model.geom_pos[gid] = [new_x, 0.0, hz]
+                self.model.geom_contype[gid] = 1
+                self.model.geom_conaffinity[gid] = 1
+            mj.mj_forward(self.model, self.data)
+
+    def snapshot_state(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of body poses, velocities, obstacle, and MG peak."""
+        mj = self._mj
+        with self.lock:
+            xpos = self.data.xpos.copy()
+            xquat = self.data.xquat.copy()
+            qpos = self.data.qpos.copy()
+            quat = self.data.qpos[3:7].copy()
+            lin_vel = self.data.qvel[0:3].copy()
+            ang_vel_z = float(self.data.qvel[5])
+            sim_t = float(self.data.time)
+            tof_origin = self.data.site_xpos[self.tof_site].copy()
+            obs_x = self._obstacle_x_m
+            mg_peak = self._mg_peak_a
+        rot = np.zeros(9, dtype=np.float64)
+        mj.mju_quat2Mat(rot, quat)
+        body_vel = rot.reshape(3, 3).T @ lin_vel
+        return {
+            "xpos": xpos,
+            "xquat": xquat,
+            "qpos": qpos,
+            "time": sim_t,
+            "body_vx": float(body_vel[0]),
+            "body_wz": ang_vel_z,
+            "obstacle_x_m": obs_x,
+            "tof_origin": tof_origin,
+            "mg_peak_a": float(mg_peak),
+        }
 
     def _read_tof(self) -> dict[str, Any]:
         mj = self._mj
