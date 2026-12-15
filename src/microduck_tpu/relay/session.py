@@ -1,0 +1,687 @@
+"""Wake-word-gated Cloud Multimodal Live relay session with fail-closed REC LED.
+
+Privacy & safety invariants (spec Slice 4 / D8a):
+  - Session stays CLOSED until an explicit local wake-word or button event fires.
+  - **Fail-closed REC LED:** if ``RecLedController.set_recording(True)`` returns
+    ``False`` or raises, the cloud session is NEVER opened and zero audio/video
+    frames leave the host.
+  - Enforces BOTH ``idle_timeout_s`` and a hard ``max_session_s`` wall-clock cap.
+  - Always turns the REC LED off when the session closes (including on error/e-stop).
+  - Exposes ONLY bounded tool calls (``set_velocity``, ``follow_person``,
+    ``set_head_pose``, ``run_skill``, ``stop``, ``speak``); every command passes
+    through ``SafetySupervisor``. Cloud tools can NEVER trigger raw torques or
+    reset a latched local emergency stop.
+  - Keeps ``mouth="robot"``: ``speak`` computes a simple speech-envelope mouth
+    angle in ``[MOUTH_CLOSED, MOUTH_OPEN]`` and writes it via ``submit_mouth``.
+  - Note: before deploying with real children on physical hardware, complete the
+    under-13/COPPA and non-training data-retention review for the chosen cloud
+    API account (tracked as a hardware-gate prerequisite, not bypassed in code).
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import math
+import time
+import wave
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from microduck_tpu.envs.layout import MOUTH_CLOSED, MOUTH_OPEN
+from microduck_tpu.relay.safety import Posture, SafetyLimits, SafetySupervisor
+
+logger = logging.getLogger(__name__)
+
+
+class RecLedError(RuntimeError):
+    """Raised when the physical/simulated camera+mic REC LED fails to engage."""
+
+
+class RecLedController(Protocol):
+    def set_recording(self, active: bool) -> bool:
+        """Set recording indicator state; return True only when verified active/off."""
+        ...
+
+
+class SimulatedRecLed:
+    """In-memory REC LED controller for simulation & fail-closed fault-injection tests."""
+
+    def __init__(self, *, fail_on_enable: bool = False, raise_on_enable: bool = False) -> None:
+        self.active = False
+        self.fail_on_enable = fail_on_enable
+        self.raise_on_enable = raise_on_enable
+        self.transitions: list[bool] = []
+
+    def set_recording(self, active: bool) -> bool:
+        if active and self.raise_on_enable:
+            raise OSError("REC LED GPIO write failed")
+        if active and self.fail_on_enable:
+            return False
+        self.active = bool(active)
+        self.transitions.append(self.active)
+        return True
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    name: str
+    args: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class CloudTurn:
+    """One response from a Cloud Multimodal Live backend."""
+
+    spoken_text: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
+    end_session: bool = False
+
+
+class CloudLiveBackend(Protocol):
+    """Abstract interface for a Cloud Multimodal Live session."""
+
+    backend_name: str
+
+    def open(self, *, tool_declarations: list[dict[str, Any]], system_instruction: str) -> None: ...
+    def send_text(self, text: str) -> CloudTurn: ...
+    def send_audio_pcm(self, pcm16: bytes, sample_rate_hz: int = 16000) -> CloudTurn | None: ...
+    def send_video_jpeg(self, jpeg_bytes: bytes) -> None: ...
+    def close(self) -> None: ...
+
+
+class ScriptedLiveBackend:
+    """Deterministic local rehearsal backend for offline sim tests (NOT a live cloud call)."""
+
+    backend_name = "scripted_rehearsal"
+
+    def __init__(self, routes: dict[str, CloudTurn] | None = None) -> None:
+        self.routes = dict(routes or {})
+        self.is_open = False
+        self.open_count = 0
+        self.close_count = 0
+        self.received_texts: list[str] = []
+        self.received_audio_bytes = 0
+        self.received_video_frames = 0
+        self.last_tools: list[dict[str, Any]] = []
+
+    def open(self, *, tool_declarations: list[dict[str, Any]], system_instruction: str) -> None:
+        self.is_open = True
+        self.open_count += 1
+        self.last_tools = list(tool_declarations)
+
+    def send_text(self, text: str) -> CloudTurn:
+        if not self.is_open:
+            raise RuntimeError("ScriptedLiveBackend is not open.")
+        self.received_texts.append(text)
+        key = text.strip().lower()
+        if key in self.routes:
+            return self.routes[key]
+        for pattern, turn in self.routes.items():
+            if pattern in key:
+                return turn
+        return CloudTurn(spoken_text="Quack! I heard you.")
+
+    def send_audio_pcm(self, pcm16: bytes, sample_rate_hz: int = 16000) -> CloudTurn | None:
+        if not self.is_open:
+            raise RuntimeError("ScriptedLiveBackend is not open.")
+        self.received_audio_bytes += len(pcm16)
+        return None
+
+    def send_video_jpeg(self, jpeg_bytes: bytes) -> None:
+        if not self.is_open:
+            raise RuntimeError("ScriptedLiveBackend is not open.")
+        self.received_video_frames += 1
+
+    def close(self) -> None:
+        if self.is_open:
+            self.is_open = False
+            self.close_count += 1
+
+
+def _pcm16_to_wav(pcm16: bytes, sample_rate_hz: int) -> bytes:
+    """Wrap mono signed 16-bit little-endian PCM bytes in a 44-byte WAV container."""
+    if isinstance(sample_rate_hz, bool) or int(sample_rate_hz) <= 0:
+        raise ValueError(f"sample_rate_hz must be positive, got {sample_rate_hz!r}.")
+    if len(pcm16) % 2 != 0:
+        raise ValueError(f"PCM16 payload length must be even, got {len(pcm16)} bytes.")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate_hz))
+        wf.writeframes(pcm16)
+    return buf.getvalue()
+
+
+class GeminiLiveBackend:
+    """Optional ``google-genai`` adapter for non-streaming, turn-based Gemini chat sessions.
+
+    Uses synchronous ``client.chats.create`` / ``send_message`` (turn-based
+    ``generateContent`` with tool calling, NOT the bidirectional streaming
+    WebSocket Gemini Live API). Lazy-imports ``google.genai`` so offline
+    simulation and unit tests have zero cloud SDK or API-key requirement.
+    Requires ``GEMINI_API_KEY`` or Vertex AI ADC (``vertexai=True``) when opened.
+    """
+
+    backend_name = "gemini_genai"
+
+    def __init__(
+        self,
+        *,
+        model: str = "gemini-2.5-flash",
+        vertexai: bool = False,
+        project: str | None = None,
+        location: str = "us-central1",
+        api_key: str | None = None,
+    ) -> None:
+        self.model = model
+        self.vertexai = vertexai
+        self.project = project
+        self.location = location
+        self.api_key = api_key
+        self._client: Any = None
+        self._chat: Any = None
+        self._config: Any = None
+        self._latest_jpeg: bytes | None = None
+        self._pending_function_calls: list[str] = []
+        self._pending_tool_responses: list[tuple[str, dict[str, Any]]] = []
+
+    def open(self, *, tool_declarations: list[dict[str, Any]], system_instruction: str) -> None:
+        from google import genai
+        from google.genai import types
+
+        self.close()
+        if self.vertexai:
+            self._client = genai.Client(vertexai=True, project=self.project, location=self.location)
+        else:
+            self._client = genai.Client(api_key=self.api_key)
+        try:
+            self._config = types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                tools=[types.Tool(function_declarations=tool_declarations)],
+                temperature=0.4,
+            )
+            self._chat = self._client.chats.create(model=self.model, config=self._config)
+        except Exception:
+            self.close()
+            raise
+
+    def submit_tool_results(self, records: Sequence[DispatchRecord]) -> None:
+        """Queue tool execution results as ``function_response`` parts for the next chat turn."""
+        for rec in records:
+            self._pending_tool_responses.append(
+                (rec.tool, {"accepted": bool(rec.accepted), "reason": str(rec.reason)})
+            )
+            if rec.tool in self._pending_function_calls:
+                self._pending_function_calls.remove(rec.tool)
+
+    def _send_parts(self, user_part: Any) -> tuple[str, tuple[ToolCall, ...]]:
+        from google.genai import types
+
+        parts: list[Any] = [
+            types.Part.from_function_response(name=name, response=payload)
+            for name, payload in self._pending_tool_responses
+        ]
+        for name in self._pending_function_calls:
+            parts.append(
+                types.Part.from_function_response(
+                    name=name,
+                    response={"accepted": False, "reason": "not_executed"},
+                )
+            )
+        parts.append(user_part)
+        if self._latest_jpeg is not None:
+            parts.append(types.Part.from_bytes(data=self._latest_jpeg, mime_type="image/jpeg"))
+            self._latest_jpeg = None
+
+        resp = self._chat.send_message(parts)
+        self._pending_tool_responses.clear()
+        calls = tuple(
+            ToolCall(name=str(fc.name), args=dict(fc.args or {}))
+            for fc in (getattr(resp, "function_calls", None) or [])
+        )
+        self._pending_function_calls = [c.name for c in calls]
+        spoken = str(getattr(resp, "text", "") or "")
+        return spoken, calls
+
+    def send_text(self, text: str) -> CloudTurn:
+        if self._chat is None:
+            raise RuntimeError("GeminiLiveBackend is not open.")
+        spoken, calls = self._send_parts(text)
+        return CloudTurn(spoken_text=spoken, tool_calls=calls)
+
+    def send_audio_pcm(self, pcm16: bytes, sample_rate_hz: int = 16000) -> CloudTurn | None:
+        if self._chat is None:
+            raise RuntimeError("GeminiLiveBackend is not open.")
+        from google.genai import types
+
+        wav_bytes = _pcm16_to_wav(pcm16, sample_rate_hz)
+        part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
+        spoken, calls = self._send_parts(part)
+        if not spoken and not calls:
+            return None
+        return CloudTurn(spoken_text=spoken, tool_calls=calls)
+
+    def send_video_jpeg(self, jpeg_bytes: bytes) -> None:
+        if self._chat is None:
+            raise RuntimeError("GeminiLiveBackend is not open.")
+        self._latest_jpeg = jpeg_bytes
+
+    def close(self) -> None:
+        client = self._client
+        self._chat = None
+        self._client = None
+        self._config = None
+        self._latest_jpeg = None
+        self._pending_function_calls.clear()
+        self._pending_tool_responses.clear()
+        if client is not None and callable(getattr(client, "close", None)):
+            client.close()
+
+
+def build_tool_declarations(
+    skill_names: Sequence[str],
+    *,
+    limits: SafetyLimits | None = None,
+) -> list[dict[str, Any]]:
+    """Bounded function-calling schema exposed to the cloud model (zero raw-torque tools)."""
+    lim = limits or SafetyLimits()
+    (np_lo, np_hi), (hp_lo, hp_hi), (hy_lo, hy_hi), (hr_lo, hr_hi) = lim.head_limits
+    return [
+        {
+            "name": "set_velocity",
+            "description": "Command bounded walking velocity (m/s, rad/s). Clamped and ToF-gated onboard.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "vx": {"type": "NUMBER", "description": f"Forward speed in m/s ({lim.min_vx} to {lim.max_vx})."},
+                    "vy": {"type": "NUMBER", "description": f"Lateral speed in m/s ({-lim.max_vy} to {lim.max_vy})."},
+                    "wz": {"type": "NUMBER", "description": f"Yaw rate in rad/s ({-lim.max_wz} to {lim.max_wz})."},
+                },
+                "required": ["vx"],
+            },
+        },
+        {
+            "name": "follow_person",
+            "description": "Approach/track a visible person. Reverse (vx < 0) is strictly blocked onboard.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "vx": {
+                        "type": "NUMBER",
+                        "description": f"Non-negative forward speed (0.0 to {lim.max_vx:.2f} m/s).",
+                    },
+                    "wz": {
+                        "type": "NUMBER",
+                        "description": f"Yaw turn rate toward target ({-lim.max_wz} to {lim.max_wz} rad/s).",
+                    },
+                },
+                "required": ["vx", "wz"],
+            },
+        },
+        {
+            "name": "set_head_pose",
+            "description": "Set head/neck joint deltas [rad] from HOME.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "neck_pitch": {"type": "NUMBER", "description": f"Delta in rad ({np_lo} to {np_hi})."},
+                    "head_pitch": {"type": "NUMBER", "description": f"Delta in rad ({hp_lo} to {hp_hi})."},
+                    "head_yaw": {"type": "NUMBER", "description": f"Delta in rad ({hy_lo} to {hy_hi})."},
+                    "head_roll": {"type": "NUMBER", "description": f"Delta in rad ({hr_lo} to {hr_hi})."},
+                },
+            },
+        },
+        {
+            "name": "run_skill",
+            "description": f"Trigger a verified onboard ONNX skill. Available: {list(skill_names)}.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "name": {"type": "STRING", "enum": list(skill_names) if skill_names else ["none"]},
+                    "hold_s": {"type": "NUMBER", "description": "Hold duration in seconds (0.5 to 10.0)."},
+                },
+                "required": ["name"],
+            },
+        },
+        {
+            "name": "stop",
+            "description": "Stop walking and smoothly unwind any active held-pose skill.",
+            "parameters": {"type": "OBJECT", "properties": {}},
+        },
+        {
+            "name": "speak",
+            "description": "Speak a short friendly line with robot-owned beak lip-sync.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "text": {"type": "STRING"},
+                    "duration_s": {"type": "NUMBER"},
+                },
+                "required": ["text"],
+            },
+        },
+    ]
+
+
+DEFAULT_SYSTEM_INSTRUCTION = (
+    "You are Microduck, a small expressive bipedal companion robot. "
+    "Keep spoken replies brief and warm. Use only the declared bounded motion "
+    "and skill tools; if a requested skill is not installed, say so clearly and "
+    "offer an installed skill instead. Never attempt unsafe or unverified moves."
+)
+
+
+@dataclass(frozen=True)
+class SessionConfig:
+    wake_phrases: tuple[str, ...] = ("hey duck", "hi duck", "okay duck")
+    idle_timeout_s: float = 15.0
+    max_session_s: float = 120.0
+    system_instruction: str = DEFAULT_SYSTEM_INSTRUCTION
+
+    def __post_init__(self) -> None:
+        if (
+            not math.isfinite(self.idle_timeout_s)
+            or not math.isfinite(self.max_session_s)
+            or self.idle_timeout_s <= 0
+            or self.max_session_s <= 0
+        ):
+            raise ValueError("idle_timeout_s and max_session_s must be finite and positive.")
+        if self.idle_timeout_s > self.max_session_s:
+            raise ValueError("idle_timeout_s must not exceed max_session_s.")
+
+
+@dataclass(frozen=True)
+class DispatchRecord:
+    tool: str
+    accepted: bool
+    reason: str
+    args: dict[str, Any] = field(default_factory=dict)
+
+
+class RelaySession:
+    """Wake-word-gated, fail-closed-LED relay connecting a cloud backend to ``SafetySupervisor``."""
+
+    def __init__(
+        self,
+        *,
+        backend: CloudLiveBackend,
+        supervisor: SafetySupervisor,
+        rec_led: RecLedController,
+        config: SessionConfig | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.backend = backend
+        self.supervisor = supervisor
+        self.rec_led = rec_led
+        self.config = config or SessionConfig()
+        self._clock = clock
+
+        self._open = False
+        self._opened_at: float = 0.0
+        self._last_activity: float = 0.0
+        self._close_reason: str = "init"
+        self._speech_until: float = 0.0
+        self._last_spoken: str = ""
+        self.audit_log: list[DispatchRecord] = []
+
+    @property
+    def is_open(self) -> bool:
+        return self._open
+
+    @property
+    def close_reason(self) -> str:
+        return self._close_reason
+
+    @property
+    def last_spoken(self) -> str:
+        return self._last_spoken
+
+    def matches_wake_word(self, transcript: str) -> bool:
+        low = transcript.strip().lower()
+        return any(phrase.strip().lower() in low for phrase in self.config.wake_phrases if phrase.strip())
+
+    def open_on_trigger(self, *, trigger: str = "wake_word") -> bool:
+        """Open a cloud session ONLY after verifying the REC LED engaged."""
+        self.poll_timeouts()
+        if self.supervisor.estop.engaged:
+            if self._open:
+                self.close("estop")
+            self._close_reason = "blocked_by_estop"
+            return False
+        if self._open:
+            self._last_activity = self._clock()
+            return True
+
+        # Fail-closed REC LED gate BEFORE opening any cloud connection.
+        try:
+            led_ok = self.rec_led.set_recording(True) is True
+        except Exception as exc:
+            self._close_reason = f"rec_led_error:{exc}"
+            self._safe_led_off()
+            raise RecLedError(f"Refusing to open cloud session: REC LED failed ({exc})") from exc
+        if not led_ok:
+            self._close_reason = "rec_led_refused"
+            self._safe_led_off()
+            raise RecLedError("Refusing to open cloud session: REC LED returned False.")
+
+        try:
+            tools = build_tool_declarations(
+                self.supervisor.skills.registered_names,
+                limits=self.supervisor.limits,
+            )
+            self.backend.open(
+                tool_declarations=tools,
+                system_instruction=self.config.system_instruction,
+            )
+        except Exception as exc:
+            self._close_reason = f"backend_open_failed:{exc}"
+            self._safe_led_off()
+            raise
+
+        now = self._clock()
+        self._open = True
+        self._opened_at = now
+        self._last_activity = now
+        self._close_reason = f"open:{trigger}"
+        return True
+
+    def _safe_led_off(self) -> None:
+        try:
+            if not self.rec_led.set_recording(False):
+                logger.warning("REC LED returned False when turning off.")
+        except Exception:
+            logger.exception("Failed to turn off REC LED.")
+
+    def close(self, reason: str = "closed") -> None:
+        self._speech_until = 0.0
+        try:
+            if self._open:
+                try:
+                    self.backend.close()
+                finally:
+                    self._open = False
+        finally:
+            self._safe_led_off()
+            self._close_reason = reason
+            self.supervisor.submit_mouth(MOUTH_CLOSED)
+
+    def poll_timeouts(self) -> str | None:
+        """Enforce idle timeout, hard max-session cap, e-stop, and lip-sync mouth envelope."""
+        now = self._clock()
+        # Update robot-owned mouth lip-sync envelope while speaking.
+        if now < self._speech_until and not self.supervisor.estop.engaged:
+            phase = 2.0 * math.pi * 5.0 * now
+            angle = MOUTH_CLOSED + 0.32 * abs(math.sin(phase))
+            self.supervisor.submit_mouth(min(angle, MOUTH_OPEN))
+        else:
+            self.supervisor.submit_mouth(MOUTH_CLOSED)
+
+        if not self._open:
+            return None
+        if self.supervisor.estop.engaged:
+            self.close("estop")
+            return "estop"
+        if (now - self._opened_at) >= self.config.max_session_s:
+            self.close("max_session_timeout")
+            return "max_session_timeout"
+        if (now - self._last_activity) >= self.config.idle_timeout_s:
+            self.close("idle_timeout")
+            return "idle_timeout"
+        return None
+
+    def handle_utterance(
+        self,
+        text: str,
+        *,
+        posture: Posture,
+        auto_wake: bool = True,
+    ) -> list[DispatchRecord]:
+        """Process a user utterance (stays closed if no wake word and session is closed)."""
+        self.poll_timeouts()
+        if not self._open:
+            if auto_wake and self.matches_wake_word(text):
+                if not self.open_on_trigger(trigger="wake_word"):
+                    return [DispatchRecord("session_open", False, self._close_reason)]
+            else:
+                return [DispatchRecord("session_gate", False, "session_closed_no_wake_word")]
+
+        self._last_activity = self._clock()
+        try:
+            turn = self.backend.send_text(text)
+        except Exception:
+            self.close("backend_error")
+            raise
+        records = self._apply_turn(turn, posture=posture)
+        if turn.end_session:
+            self.close("backend_end_session")
+        return records
+
+    def stream_audio(self, pcm16: bytes, *, posture: Posture, sample_rate_hz: int = 16000) -> list[DispatchRecord]:
+        """Forward PCM16 audio ONLY while session is open (and REC LED is verified on)."""
+        self.poll_timeouts()
+        if not self._open:
+            return []
+        self._last_activity = self._clock()
+        try:
+            turn = self.backend.send_audio_pcm(pcm16, sample_rate_hz=sample_rate_hz)
+        except Exception:
+            self.close("backend_error")
+            raise
+        if turn is None:
+            return []
+        records = self._apply_turn(turn, posture=posture)
+        if turn.end_session:
+            self.close("backend_end_session")
+        return records
+
+    def stream_video_jpeg(self, jpeg_bytes: bytes) -> bool:
+        """Forward a camera frame ONLY while session is open (and REC LED is verified on)."""
+        self.poll_timeouts()
+        if not self._open:
+            return False
+        try:
+            self.backend.send_video_jpeg(jpeg_bytes)
+        except Exception:
+            self.close("backend_error")
+            raise
+        return True
+
+    def _apply_turn(self, turn: CloudTurn, *, posture: Posture) -> list[DispatchRecord]:
+        records: list[DispatchRecord] = []
+        if turn.spoken_text:
+            self._last_spoken = turn.spoken_text
+            dur = max(0.8, min(6.0, len(turn.spoken_text) * 0.055))
+            self._speech_until = self._clock() + dur
+
+        for call in turn.tool_calls:
+            rec = self.dispatch_tool(call, posture=posture)
+            records.append(rec)
+            self.audit_log.append(rec)
+
+        if records:
+            submit_fn = getattr(self.backend, "submit_tool_results", None)
+            if callable(submit_fn):
+                try:
+                    submit_fn(records)
+                except Exception:
+                    self.close("backend_error")
+                    raise
+        return records
+
+    def dispatch_tool(self, call: ToolCall, *, posture: Posture) -> DispatchRecord:
+        """Validate and route a single cloud tool call through ``SafetySupervisor``."""
+        if not isinstance(call.args, dict):
+            return DispatchRecord(
+                tool=call.name,
+                accepted=False,
+                reason="invalid_args:args_must_be_dict",
+                args={},
+            )
+        a = call.args
+
+        def _num(key: str, default: float = 0.0) -> float:
+            val = a.get(key, default)
+            if isinstance(val, bool):
+                raise TypeError(f"{key} must be a number, not bool")
+            return float(val)
+
+        try:
+            if call.name == "set_velocity":
+                ok, reason = self.supervisor.submit_velocity(
+                    _num("vx"),
+                    _num("vy"),
+                    _num("wz"),
+                    mode="manual",
+                )
+            elif call.name == "follow_person":
+                vx = _num("vx")
+                wz = _num("wz")
+                ok, reason = self.supervisor.submit_velocity(vx, 0.0, wz, mode="follow_person")
+                if ok and vx < 0.0:
+                    reason = "ok:reverse_blocked_in_follow_person"
+            elif call.name == "set_head_pose":
+                ok, reason = self.supervisor.submit_head_pose(
+                    _num("neck_pitch"),
+                    _num("head_pitch"),
+                    _num("head_yaw"),
+                    _num("head_roll"),
+                )
+            elif call.name == "run_skill":
+                raw_hold = a.get("hold_s")
+                if raw_hold is None:
+                    hold = None
+                elif isinstance(raw_hold, bool):
+                    raise ValueError("hold_s must be a number, not bool")
+                else:
+                    hold = float(raw_hold)
+                    if not math.isfinite(hold) or not (0.5 <= hold <= 10.0):
+                        raise ValueError(f"hold_s={raw_hold!r} outside [0.5, 10.0]")
+                ok, reason = self.supervisor.request_skill(
+                    str(a.get("name", "")), posture=posture, hold_s=hold
+                )
+            elif call.name == "stop":
+                self.supervisor.stop_motion()
+                ok, reason = True, "ok"
+            elif call.name == "speak":
+                text = str(a.get("text", ""))
+                raw_dur = a.get("duration_s")
+                if raw_dur is None:
+                    dur = max(0.8, min(6.0, len(text) * 0.055))
+                elif isinstance(raw_dur, bool):
+                    raise ValueError("duration_s must be a number, not bool")
+                else:
+                    dur = float(raw_dur)
+                    if not math.isfinite(dur) or dur <= 0.0:
+                        raise ValueError(f"duration_s must be finite and positive, got {raw_dur!r}")
+                self._last_spoken = text
+                self._speech_until = self._clock() + max(0.1, min(dur, 10.0))
+                ok, reason = True, "ok"
+            else:
+                # Reject unknown tools (including any hypothetical reset_estop / set_torque).
+                ok, reason = False, f"forbidden_tool:{call.name}"
+        except (TypeError, ValueError, OverflowError) as exc:
+            ok, reason = False, f"invalid_args:{exc}"
+        return DispatchRecord(tool=call.name, accepted=ok, reason=reason, args=dict(a))
