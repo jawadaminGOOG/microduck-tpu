@@ -41,7 +41,7 @@ _SKILL_ALIASES: dict[str, tuple[str, ...]] = {
     "proud-duck": ("proud", "chest out", "stand proud", "strike a pose"),
     "happy-crouch": ("crouch", "happy crouch", "get low", "duck down"),
     "stargaze": ("stargaze", "stars", "look at the sky", "look at the stars"),
-    "running": ("running", "sprint", "jog", "go for a run", "run fast"),
+    "running": ("running", "sprint", "jog", "go for a run", "run fast", "run forward", "start running"),
     "happy-hop": ("happy hop", "hop", "jump", "bounce", "boing"),
     "moonwalk": ("moonwalk", "moon walk", "glide back", "michael jackson"),
     "squat": ("squat", "squats", "deep squat", "do a squat"),
@@ -158,10 +158,18 @@ class LocalIntentBackend:
                     best = (len(alias), name)
         if best is not None:
             return best[1]
-        # 3. Bare "hello" maps to greeting-bow only when it is the entire utterance.
+        # 3. Bare "hello" -> greeting-bow, standalone "run" (+ optional please/duration/now) -> running
+        #    without hijacking "run <other-skill>" or "run backwards".
         if norm == "hello":
             for name in self._skills:
                 if name.lower() == "greeting-bow":
+                    return name
+        if re.fullmatch(
+            r"(?:please\s+)?run(?:\s+for\s+\d+(?:\.\d+|\s+\d+)?\s*(?:s|sec|secs|second|seconds))?(?:\s+now)?",
+            norm,
+        ):
+            for name in self._skills:
+                if name.lower() == "running":
                     return name
         return None
 

@@ -1154,3 +1154,449 @@ def test_marketplace_specs_new_primitives_env_and_scorer(tmp_path: Path):
         assert 0.0 <= py_m[f"reward/{prim}"] <= w + 1e-5
         if "gait_air_time" in sp.reward_weights:
             assert 0.0 <= py_m["reward/gait_air_time"] <= sp.reward_weights["gait_air_time"] + 1e-5
+
+
+def test_warm_start_actor_and_sweep_forwarding(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from microduck_tpu.config import PPOConfig
+    from microduck_tpu.factory.proposer import marketplace_seed_specs
+    from microduck_tpu.factory.schema import save_trick_spec
+    from microduck_tpu.rl.networks import ActorCritic
+    from microduck_tpu.rl.normalizer import RunningNormalizer
+    from microduck_tpu.rl.ppo import PPOTrainer
+
+    # 1. Build source trainer with distinct actor/critic/obs_norm/priv_norm weights.
+    cfg = PPOConfig(init_noise_std=0.4)
+    src_model = ActorCritic(8, 12, 4, hidden_sizes=(16, 8), init_noise_std=0.12)
+    src_obs = RunningNormalizer(8)
+    src_priv = RunningNormalizer(12)
+    with torch.no_grad():
+        for p in src_model.actor.layers.parameters():
+            p.fill_(0.25)
+        for p in src_model.critic.layers.parameters():
+            p.fill_(0.75)
+        src_obs.mean.fill_(1.5)
+        src_obs.m2.fill_(4.0)
+        src_obs.count.fill_(10.0)
+        src_priv.mean.fill_(2.5)
+        src_priv.count.fill_(10.0)
+    src_trainer = PPOTrainer(src_model, src_obs, src_priv, cfg, device=torch.device("cpu"), compile_ppo=False)
+    src_state = src_trainer.state_dict()
+
+    # 2. Warm-start target trainer: actor layers + obs_norm copied; critic, priv_norm, optimizer stay fresh; std reset.
+    dst_model = ActorCritic(8, 12, 4, hidden_sizes=(16, 8), init_noise_std=0.4)
+    dst_obs = RunningNormalizer(8)
+    dst_priv = RunningNormalizer(12)
+    with torch.no_grad():
+        for p in dst_model.critic.layers.parameters():
+            p.fill_(-0.33)
+    dst_trainer = PPOTrainer(dst_model, dst_obs, dst_priv, cfg, device=torch.device("cpu"), compile_ppo=False)
+    dst_trainer.warm_start_actor_from_state_dict(src_state, reset_noise_std=0.35)
+
+    for p in dst_model.actor.layers.parameters():
+        assert torch.allclose(p, torch.full_like(p, 0.25))
+    assert torch.allclose(dst_model.actor.std, torch.full((4,), 0.35))
+    assert torch.allclose(dst_obs.mean, torch.full((8,), 1.5))
+    assert float(dst_obs.count.item()) == pytest.approx(10.0)
+    # Critic & priv_norm must remain untouched.
+    for p in dst_model.critic.layers.parameters():
+        assert torch.allclose(p, torch.full_like(p, -0.33))
+    assert torch.allclose(dst_priv.mean, torch.zeros(12))
+    assert float(dst_priv.count.item()) == 0.0
+    assert dst_trainer.optimizer.state == {}
+
+    # 3. reset_noise_std=None falls back to ppo_cfg.init_noise_std.
+    dst_trainer.warm_start_actor_from_state_dict(src_state)
+    assert torch.allclose(dst_model.actor.std, torch.full((4,), cfg.init_noise_std))
+
+    # 4. Negative branches fail fast AND atomically (no partial mutation of actor.layers).
+    with pytest.raises(TypeError, match="trainer state dict"):
+        dst_trainer.warm_start_actor_from_state_dict("not-a-dict")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="model"):
+        dst_trainer.warm_start_actor_from_state_dict({"model": {}, "obs_norm": None})  # type: ignore[dict-item]
+    with pytest.raises(TypeError, match="bool"):
+        dst_trainer.warm_start_actor_from_state_dict(src_state, reset_noise_std=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="reset_noise_std"):
+        dst_trainer.warm_start_actor_from_state_dict(src_state, reset_noise_std=0.0)
+
+    bad_model = ActorCritic(10, 12, 4, hidden_sizes=(16, 8))
+    bad_trainer = PPOTrainer(
+        bad_model, RunningNormalizer(10), RunningNormalizer(12), cfg, device=torch.device("cpu"), compile_ppo=False
+    )
+    with pytest.raises(ValueError, match="shape mismatch"):
+        bad_trainer.warm_start_actor_from_state_dict(src_state)
+
+    # Atomic rollback test: corrupted obs_norm (missing count / bad shape / NaN) must leave actor untouched!
+    with torch.no_grad():
+        for p in dst_model.actor.layers.parameters():
+            p.fill_(0.99)
+    bad_obs_missing_count = {
+        "model": src_state["model"],
+        "obs_norm": {"mean": src_state["obs_norm"]["mean"], "m2": src_state["obs_norm"]["m2"]},
+    }
+    with pytest.raises(ValueError, match="obs_norm keys"):
+        dst_trainer.warm_start_actor_from_state_dict(bad_obs_missing_count)
+    for p in dst_model.actor.layers.parameters():
+        assert torch.allclose(p, torch.full_like(p, 0.99))
+
+    nan_obs = {
+        "model": src_state["model"],
+        "obs_norm": {
+            "mean": torch.full((8,), float("nan")),
+            "m2": src_state["obs_norm"]["m2"],
+            "count": src_state["obs_norm"]["count"],
+        },
+    }
+    with pytest.raises(ValueError, match="Non-finite"):
+        dst_trainer.warm_start_actor_from_state_dict(nan_obs)
+    for p in dst_model.actor.layers.parameters():
+        assert torch.allclose(p, torch.full_like(p, 0.99))
+
+    # Missing actor layer key, non-finite actor weight, and obs_norm shape mismatch also fail atomically.
+    missing_layer = {
+        "model": {k: v for k, v in src_state["model"].items() if k != "actor.layers.0.weight"},
+        "obs_norm": src_state["obs_norm"],
+    }
+    with pytest.raises(ValueError, match="layer keys"):
+        dst_trainer.warm_start_actor_from_state_dict(missing_layer)
+    nan_actor_model = dict(src_state["model"])
+    nan_actor_model["actor.layers.0.weight"] = torch.full_like(
+        src_state["model"]["actor.layers.0.weight"], float("nan")
+    )
+    with pytest.raises(ValueError, match="Non-finite"):
+        dst_trainer.warm_start_actor_from_state_dict(
+            {"model": nan_actor_model, "obs_norm": src_state["obs_norm"]}
+        )
+    bad_norm_shape = {
+        "model": src_state["model"],
+        "obs_norm": {
+            "mean": torch.zeros(4),
+            "m2": src_state["obs_norm"]["m2"],
+            "count": src_state["obs_norm"]["count"],
+        },
+    }
+    with pytest.raises(ValueError, match="obs_norm shape"):
+        dst_trainer.warm_start_actor_from_state_dict(bad_norm_shape)
+    for p in dst_model.actor.layers.parameters():
+        assert torch.allclose(p, torch.full_like(p, 0.99))
+
+    # 5. run_parallel_sweep & CLI sweep forwarding and validation.
+    mkt = {s.name: s for s in marketplace_seed_specs()}
+    with pytest.raises(TypeError, match="init_from_ckpt"):
+        run_parallel_sweep(
+            [mkt["running"]],
+            work_dir=tmp_path / "w_bad0",
+            export_root=str(tmp_path / "e_bad0"),
+            device="cpu",
+            init_from_ckpt=123,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="init_from_ckpt"):
+        run_parallel_sweep(
+            [mkt["running"]],
+            work_dir=tmp_path / "w_bad1",
+            export_root=str(tmp_path / "e_bad1"),
+            device="cpu",
+            init_from_ckpt="   ",
+        )
+    for bad_std in (0.0, -0.5, float("nan"), True):
+        with pytest.raises(ValueError, match="init_noise_std"):
+            run_parallel_sweep(
+                [mkt["running"]],
+                work_dir=tmp_path / "w_bad2",
+                export_root=str(tmp_path / "e_bad2"),
+                device="cpu",
+                init_noise_std=bad_std,  # type: ignore[arg-type]
+            )
+
+    probe_script = tmp_path / "probe_ws.py"
+    argv_log = tmp_path / "probe_ws_argv.json"
+    probe_script.write_text(
+        "import json, sys\n"
+        f"open({str(argv_log)!r}, 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    run_parallel_sweep(
+        [mkt["running"]],
+        work_dir=tmp_path / "w_ok",
+        export_root=str(tmp_path / "e_ok"),
+        device="cpu",
+        num_cores=1,
+        init_from_ckpt="gs://bucket/walk.pt",
+        init_noise_std=0.35,
+        train_script=probe_script,
+    )
+    argv_ws = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert argv_ws[argv_ws.index("--init-from-ckpt") + 1] == "gs://bucket/walk.pt"
+    assert argv_ws[argv_ws.index("--init-noise-std") + 1] == "0.35"
+
+    cli = _load_cli_module()
+    captured: dict[str, Any] = {}
+
+    def _fake_sweep(specs_in, **kw):
+        captured["init_from_ckpt"] = kw["init_from_ckpt"]
+        captured["init_noise_std"] = kw["init_noise_std"]
+        return []
+
+    spec_dir = tmp_path / "ws_specs"
+    spec_dir.mkdir()
+    save_trick_spec(mkt["running"], spec_dir / "running.json")
+    orig_sweep = cli.run_parallel_sweep
+    cli.run_parallel_sweep = _fake_sweep
+    try:
+        cli.main(
+            [
+                "sweep",
+                "--specs-dir",
+                str(spec_dir),
+                "--export-root",
+                str(tmp_path / "ws_exp"),
+                "--device",
+                "cpu",
+                "--init-from-ckpt",
+                "gs://bucket/walk.pt",
+                "--init-noise-std",
+                "0.35",
+            ]
+        )
+    finally:
+        cli.run_parallel_sweep = orig_sweep
+    assert captured == {"init_from_ckpt": "gs://bucket/walk.pt", "init_noise_std": 0.35}
+
+    # 6. Direct scripts/train.py --init-from-ckpt tests: whitespace guard, dim mismatch, happy path, resume precedence.
+    from microduck_tpu.config import BridgeConfig, EnvConfig
+    from microduck_tpu.rl.checkpoint import load_checkpoint, save_checkpoint
+
+    train_spec = importlib.util.spec_from_file_location(
+        "train_cli_mod", Path(__file__).resolve().parents[1] / "scripts" / "train.py"
+    )
+    assert train_spec is not None and train_spec.loader is not None
+    train_mod = importlib.util.module_from_spec(train_spec)
+    train_spec.loader.exec_module(train_mod)
+
+    with pytest.raises(ValueError, match="--init-from-ckpt"):
+        train_mod.main(["--device", "cpu", "--init-from-ckpt", "   "])
+
+    with pytest.raises(ValueError, match="init_noise_std"):
+        PPOConfig(init_noise_std=float("nan"))
+    with pytest.raises(ValueError, match="init_noise_std"):
+        PPOConfig(std_min=float("nan"))
+    with pytest.raises(ValueError, match="init_noise_std"):
+        PPOConfig(init_noise_std=1e-6, std_min=1e-4)
+
+    # Save a synthetic 65->15 checkpoint and a mismatched 61->14 checkpoint to exercise train.py directly.
+    try:
+        resolve_assets_dir()
+    except FileNotFoundError:
+        return
+
+    trick_sp = save_trick_spec(mkt["running"], tmp_path / "run_spec.json")
+    env_c = EnvConfig(task="declarative_trick", trick_spec_path=str(trick_sp), num_envs=2, episode_length=8)
+    br_c = BridgeConfig(unroll_length=2)
+    ppo_c = PPOConfig(init_noise_std=0.35, num_minibatches=2, updates_per_batch=1)
+
+    bad_ckpt_dir = tmp_path / "bad_dim_ckpt"
+    save_checkpoint(
+        bad_ckpt_dir,
+        trainer_state=src_state,
+        global_step=10,
+        iteration=1,
+        curriculum_elapsed=5,
+        env_cfg=env_c,
+        bridge_cfg=br_c,
+        ppo_cfg=ppo_c,
+        obs_dim=61,
+        priv_dim=76,
+        action_dim=14,
+    )
+    with pytest.raises(ValueError, match="obs_dim mismatch"):
+        train_mod.main(
+            [
+                "--device",
+                "cpu",
+                "--task",
+                "declarative_trick",
+                "--trick-spec",
+                str(trick_sp),
+                "--num-envs",
+                "2",
+                "--episode-length",
+                "8",
+                "--unroll-length",
+                "2",
+                "--max-iters",
+                "0",
+                "--num-minibatches",
+                "2",
+                "--updates-per-batch",
+                "1",
+                "--resume",
+                "none",
+                "--init-from-ckpt",
+                str(bad_ckpt_dir),
+                "--no-compile",
+            ]
+        )
+
+    # Valid 65->15 warm-start checkpoint -> max_iters=0 exercises load + warm_started_from + resume precedence cleanly.
+    ok_model = ActorCritic(65, 80, 15, hidden_sizes=ppo_c.hidden_sizes, init_noise_std=0.15)
+    ok_obs = RunningNormalizer(65)
+    ok_priv = RunningNormalizer(80)
+    with torch.no_grad():
+        for p in ok_model.actor.layers.parameters():
+            p.fill_(0.02)
+        ok_obs.mean.fill_(0.1)
+        ok_obs.count.fill_(5.0)
+    ok_trainer = PPOTrainer(ok_model, ok_obs, ok_priv, ppo_c, device=torch.device("cpu"), compile_ppo=False)
+    init_dir = tmp_path / "init_walk_ckpt"
+    save_checkpoint(
+        init_dir,
+        trainer_state=ok_trainer.state_dict(),
+        global_step=1000,
+        iteration=10,
+        curriculum_elapsed=500,
+        env_cfg=env_c,
+        bridge_cfg=br_c,
+        ppo_cfg=ppo_c,
+        obs_dim=65,
+        priv_dim=80,
+        action_dim=15,
+    )
+    run_ckpt_dir = tmp_path / "ws_run_ckpt"
+    res_ws = train_mod.main(
+        [
+            "--device",
+            "cpu",
+            "--task",
+            "declarative_trick",
+            "--trick-spec",
+            str(trick_sp),
+            "--num-envs",
+            "2",
+            "--episode-length",
+            "8",
+            "--unroll-length",
+            "2",
+            "--max-iters",
+            "0",
+            "--num-minibatches",
+            "2",
+            "--updates-per-batch",
+            "1",
+            "--checkpoint-dir",
+            str(run_ckpt_dir),
+            "--resume",
+            "auto",
+            "--init-from-ckpt",
+            str(init_dir),
+            "--init-noise-std",
+            "0.35",
+            "--no-compile",
+        ]
+    )
+    assert res_ws["warm_started_from"] == str(init_dir)
+    assert res_ws["resumed_from"] is None
+    assert res_ws["iterations"] == 0
+    # Verify warm-start actually loaded actor + obs_norm and reset actor.std while leaving priv_norm fresh.
+    assert res_ws["last_checkpoint"]
+    saved_ws, _ = load_checkpoint(res_ws["last_checkpoint"])
+    saved_tr = saved_ws["trainer"]
+    assert torch.allclose(
+        saved_tr["model"]["actor.layers.0.weight"],
+        torch.full_like(saved_tr["model"]["actor.layers.0.weight"], 0.02),
+    )
+    assert torch.allclose(saved_tr["model"]["actor.std"], torch.full((15,), 0.35))
+    assert torch.allclose(saved_tr["obs_norm"]["mean"], torch.full((65,), 0.1))
+    assert float(saved_tr["priv_norm"]["count"].item()) == 0.0
+
+    # Matching obs_dim=65 with mismatched action_dim=14 fails fast.
+    bad_act_dir = tmp_path / "bad_act_ckpt"
+    save_checkpoint(
+        bad_act_dir,
+        trainer_state=ok_trainer.state_dict(),
+        global_step=10,
+        iteration=1,
+        curriculum_elapsed=5,
+        env_cfg=env_c,
+        bridge_cfg=br_c,
+        ppo_cfg=ppo_c,
+        obs_dim=65,
+        priv_dim=80,
+        action_dim=14,
+    )
+    with pytest.raises(ValueError, match="action_dim mismatch"):
+        train_mod.main(
+            [
+                "--device",
+                "cpu",
+                "--task",
+                "declarative_trick",
+                "--trick-spec",
+                str(trick_sp),
+                "--num-envs",
+                "2",
+                "--episode-length",
+                "8",
+                "--unroll-length",
+                "2",
+                "--max-iters",
+                "0",
+                "--num-minibatches",
+                "2",
+                "--updates-per-batch",
+                "1",
+                "--resume",
+                "none",
+                "--init-from-ckpt",
+                str(bad_act_dir),
+                "--no-compile",
+            ]
+        )
+
+    # Pre-existing checkpoint in --checkpoint-dir with --resume auto takes precedence over --init-from-ckpt.
+    save_checkpoint(
+        run_ckpt_dir,
+        trainer_state=ok_trainer.state_dict(),
+        global_step=400,
+        iteration=4,
+        curriculum_elapsed=200,
+        env_cfg=env_c,
+        bridge_cfg=br_c,
+        ppo_cfg=ppo_c,
+        obs_dim=65,
+        priv_dim=80,
+        action_dim=15,
+    )
+    res_resume = train_mod.main(
+        [
+            "--device",
+            "cpu",
+            "--task",
+            "declarative_trick",
+            "--trick-spec",
+            str(trick_sp),
+            "--num-envs",
+            "2",
+            "--episode-length",
+            "8",
+            "--unroll-length",
+            "2",
+            "--max-iters",
+            "0",
+            "--num-minibatches",
+            "2",
+            "--updates-per-batch",
+            "1",
+            "--checkpoint-dir",
+            str(run_ckpt_dir),
+            "--resume",
+            "auto",
+            "--init-from-ckpt",
+            str(init_dir),
+            "--init-noise-std",
+            "0.35",
+            "--no-compile",
+        ]
+    )
+    assert res_resume["resumed_from"] is not None
+    assert res_resume["warm_started_from"] is None
+    assert res_resume["iterations"] == 4

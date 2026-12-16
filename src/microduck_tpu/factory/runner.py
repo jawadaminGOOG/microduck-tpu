@@ -185,6 +185,8 @@ def run_parallel_sweep(
     max_wall_s: float = 0.0,
     log_every: int = 25,
     export_every_iters: int = 0,
+    init_from_ckpt: str = "",
+    init_noise_std: float | None = None,
     seed_base: int = 100,
     assets_dir: str | None = None,
     train_script: str | Path | None = None,
@@ -224,6 +226,17 @@ def run_parallel_sweep(
         raise ValueError(f"stagger_s must be a finite non-negative number, got {stagger_s!r}.")
     if isinstance(export_every_iters, bool) or not isinstance(export_every_iters, int) or export_every_iters < 0:
         raise ValueError(f"export_every_iters must be a non-negative int, got {export_every_iters!r}.")
+    if not isinstance(init_from_ckpt, str):
+        raise TypeError(f"init_from_ckpt must be a string, got {type(init_from_ckpt).__name__}.")
+    if init_from_ckpt and not init_from_ckpt.strip():
+        raise ValueError("init_from_ckpt must not be whitespace-only.")
+    if init_noise_std is not None and (
+        isinstance(init_noise_std, bool)
+        or not isinstance(init_noise_std, (int, float))
+        or not math.isfinite(init_noise_std)
+        or init_noise_std <= 0.0
+    ):
+        raise ValueError(f"init_noise_std must be a finite positive number, got {init_noise_std!r}.")
     resolved_cores = _resolve_core_ids(num_cores, core_ids)
 
     if not specs:
@@ -316,6 +329,10 @@ def run_parallel_sweep(
             script_args += ["--max-wall-s", str(max_wall_s)]
         if export_every_iters > 0:
             script_args += ["--export-every-iters", str(export_every_iters)]
+        if init_from_ckpt:
+            script_args += ["--init-from-ckpt", init_from_ckpt.strip()]
+        if init_noise_std is not None:
+            script_args += ["--init-noise-std", str(init_noise_std)]
         if assets_dir:
             script_args += ["--assets-dir", str(assets_dir)]
 

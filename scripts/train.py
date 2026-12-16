@@ -312,6 +312,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Checkpointing & export
     parser.add_argument("--checkpoint-dir", type=str, default="")
     parser.add_argument("--resume", type=str, default="auto", help="'auto', 'none', or explicit .pt path.")
+    parser.add_argument(
+        "--init-from-ckpt",
+        type=str,
+        default="",
+        help=(
+            "Optional local or gs:// .pt file or checkpoint directory (with latest.json) "
+            "to warm-start actor weights + obs_norm (critic/optimizer stay fresh)."
+        ),
+    )
     parser.add_argument("--checkpoint-interval-s", type=float, default=600.0)
     parser.add_argument("--checkpoint-every-iters", type=int, default=0)
     parser.add_argument("--export-dir", type=str, default="", help="Local dir or gs:// URI for final ONNX bundle.")
@@ -357,6 +366,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "/" in args.export_name or args.export_name != args.export_name.strip()
     ):
         raise ValueError(f"--export-name must be a bare word without '/', got {args.export_name!r}.")
+    if args.init_from_ckpt and not args.init_from_ckpt.strip():
+        raise ValueError("--init-from-ckpt must not be whitespace-only.")
 
     ckpt_root, export_root, milestone_root = _resolve_output_dirs(
         args.checkpoint_dir, args.export_dir, args.milestone_dir
@@ -551,6 +562,7 @@ def _run_training(
     iteration = 0
     curriculum_elapsed = 0
     resumed_from: str | None = None
+    warm_started_from: str | None = None
 
     # Resume logic (all ranks load the same committed checkpoint).
     resume_target: str | None = None
@@ -573,6 +585,31 @@ def _run_training(
                 f"[train] resumed from {resume_target} "
                 f"(iter={iteration}, global_step={global_step}, curriculum_elapsed={curriculum_elapsed}, "
                 f"lr={trainer.current_lr:.3e})",
+                flush=True,
+            )
+    elif args.init_from_ckpt:
+        init_uri = args.init_from_ckpt.strip()
+        payload, _ = load_checkpoint(init_uri)
+        ckpt_obs = payload.get("obs_dim")
+        ckpt_act = payload.get("action_dim")
+        if ckpt_obs is not None and int(ckpt_obs) != spec.obs_dim:
+            raise ValueError(
+                f"--init-from-ckpt obs_dim mismatch: checkpoint={ckpt_obs}, task={spec.obs_dim}."
+            )
+        if ckpt_act is not None and int(ckpt_act) != spec.action_dim:
+            raise ValueError(
+                f"--init-from-ckpt action_dim mismatch: checkpoint={ckpt_act}, task={spec.action_dim}."
+            )
+        trainer.warm_start_actor_from_state_dict(
+            payload["trainer"],
+            reset_noise_std=ppo_cfg.init_noise_std,
+        )
+        trainer.sync_initial_state(src_rank=0)
+        warm_started_from = init_uri
+        if rank == 0:
+            print(
+                f"[train] warm-started actor + obs_norm from {init_uri} "
+                f"(reset_noise_std={ppo_cfg.init_noise_std:.3f}, fresh critic/optimizer)",
                 flush=True,
             )
     else:
@@ -862,6 +899,7 @@ def _run_training(
             "global_step": global_step,
             "curriculum_elapsed": curriculum_elapsed,
             "resumed_from": resumed_from,
+            "warm_started_from": warm_started_from,
             "last_checkpoint": last_ckpt_uri,
             "exported_onnx": exported_onnx,
             "stopped_by_signal": stopped_by_signal,

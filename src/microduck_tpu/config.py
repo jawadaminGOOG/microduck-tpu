@@ -153,8 +153,14 @@ class PPOConfig:
     def __post_init__(self) -> None:
         if not self.hidden_sizes or any(h <= 0 for h in self.hidden_sizes):
             raise ValueError(f"hidden_sizes must be positive ints, got {self.hidden_sizes}.")
-        if self.init_noise_std <= 0.0 or self.std_min <= 0.0:
-            raise ValueError("init_noise_std and std_min must be positive.")
+        if (
+            not math.isfinite(self.init_noise_std)
+            or not math.isfinite(self.std_min)
+            or self.init_noise_std <= 0.0
+            or self.std_min <= 0.0
+            or self.init_noise_std < self.std_min
+        ):
+            raise ValueError("init_noise_std and std_min must be finite, positive, and init_noise_std >= std_min.")
         if self.obs_norm_eps <= 0.0:
             raise ValueError(f"obs_norm_eps must be positive, got {self.obs_norm_eps}.")
         if self.num_minibatches <= 0 or self.updates_per_batch <= 0:

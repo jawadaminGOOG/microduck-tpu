@@ -1312,3 +1312,53 @@ def test_guarded_forward_skill_surfaces_tof_stop_telemetry(tmp_path: Path) -> No
         assert seen_tof_stop, "Expected guarded forward skill at obstacle to surface tof_band='stop'"
     finally:
         ctrl.close()
+
+
+def test_local_intent_bare_run_does_not_hijack_other_skills() -> None:
+    backend = LocalIntentBackend()
+    backend.open(
+        system_instruction="test",
+        tool_declarations=build_tool_declarations(["running", "squat"]),
+    )
+    for phrase in (
+        "run",
+        "run forward",
+        "start running",
+        "please run for 3 seconds",
+        "please run for 2.5 seconds",
+        "run now",
+    ):
+        turn = backend.send_text(phrase)
+        assert len(turn.tool_calls) == 1, f"Expected 1 tool call for {phrase!r}"
+        assert turn.tool_calls[0].name == "run_skill"
+        assert turn.tool_calls[0].args["name"] == "running"
+        if "2.5" in phrase:
+            assert turn.tool_calls[0].args["hold_s"] == pytest.approx(2.5)
+
+    # "run backwards" must map to backward velocity, never forward running.
+    t_back = backend.send_text("run backwards")
+    assert len(t_back.tool_calls) == 1
+    assert t_back.tool_calls[0].name == "set_velocity"
+    assert t_back.tool_calls[0].args["vx"] < 0.0
+
+    # Multi-clause choreography ending in bare "run".
+    t_combo = backend.send_text("walk forward, then run")
+    assert [tc.name for tc in t_combo.tool_calls] == ["set_velocity", "run_skill"]
+    assert t_combo.tool_calls[1].args["name"] == "running"
+
+    # Must not hijack "run <other-skill>".
+    t_sq = backend.send_text("run squat")
+    assert t_sq.tool_calls[0].name == "run_skill"
+    assert t_sq.tool_calls[0].args["name"] == "squat"
+    backend.close()
+
+    # When "running" is not installed, bare "run" / "run forward" must not invoke run_skill.
+    backend_no_run = LocalIntentBackend()
+    backend_no_run.open(
+        system_instruction="test",
+        tool_declarations=build_tool_declarations(["squat"]),
+    )
+    for phrase in ("run", "run forward"):
+        turn = backend_no_run.send_text(phrase)
+        assert all(tc.name != "run_skill" for tc in turn.tool_calls)
+    backend_no_run.close()

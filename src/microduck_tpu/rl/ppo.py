@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -461,3 +462,80 @@ class PPOTrainer:
             for group in self.optimizer.param_groups:
                 group["lr"] = self.lr_tensor
         self.set_learning_rate(restored_lr)
+
+    def warm_start_actor_from_state_dict(
+        self,
+        state: dict[str, Any],
+        *,
+        reset_noise_std: float | None = None,
+    ) -> None:
+        """Warm-start actor MLP weights and ``obs_norm`` while keeping critic/optimizer fresh.
+
+        Useful when fine-tuning a dynamic locomotion skill (e.g., upright running)
+        from a converged walking checkpoint: the actor starts upright and stepping,
+        while a fresh critic, fresh Adam state, and reset exploration std adapt
+        cleanly to the new reward scale.
+        """
+        if not isinstance(state, dict):
+            raise TypeError(f"Expected trainer state dict, got {type(state).__name__}.")
+        model_state = state.get("model")
+        obs_norm_state = state.get("obs_norm")
+        if not isinstance(model_state, dict) or not isinstance(obs_norm_state, dict):
+            raise TypeError("Checkpoint trainer state must contain 'model' and 'obs_norm' dicts.")
+
+        if isinstance(reset_noise_std, bool):
+            raise TypeError(f"reset_noise_std must be a float or None, got bool {reset_noise_std!r}.")
+        target_std = (
+            float(self.ppo_cfg.init_noise_std)
+            if reset_noise_std is None
+            else float(reset_noise_std)
+        )
+        if not math.isfinite(target_std) or target_std < self.model.actor.std_min:
+            raise ValueError(
+                f"reset_noise_std must be finite and >= {self.model.actor.std_min}, got {target_std!r}."
+            )
+
+        prefix = "actor.layers."
+        actor_layers_state: dict[str, torch.Tensor] = {
+            k[len(prefix) :]: v
+            for k, v in model_state.items()
+            if isinstance(k, str) and k.startswith(prefix)
+        }
+        expected_layers = self.model.actor.layers.state_dict()
+        if set(actor_layers_state.keys()) != set(expected_layers.keys()):
+            raise ValueError(
+                "Actor MLP layer keys in warm-start checkpoint do not match target model: "
+                f"got {sorted(actor_layers_state.keys())}, expected {sorted(expected_layers.keys())}."
+            )
+        for k, expected_t in expected_layers.items():
+            src_t = actor_layers_state[k]
+            if not isinstance(src_t, torch.Tensor) or tuple(src_t.shape) != tuple(expected_t.shape):
+                raise ValueError(
+                    f"Actor weight shape mismatch for {k!r}: "
+                    f"checkpoint={tuple(src_t.shape) if isinstance(src_t, torch.Tensor) else type(src_t).__name__}, "
+                    f"expected={tuple(expected_t.shape)}."
+                )
+            if not bool(torch.isfinite(src_t).all()):
+                raise ValueError(f"Non-finite values in warm-start actor weight {k!r}.")
+
+        expected_norm = self.obs_norm.state_dict()
+        if set(obs_norm_state.keys()) != set(expected_norm.keys()):
+            raise ValueError(
+                "obs_norm keys in warm-start checkpoint do not match target normalizer: "
+                f"got {sorted(obs_norm_state.keys())}, expected {sorted(expected_norm.keys())}."
+            )
+        for k, expected_t in expected_norm.items():
+            src_t = obs_norm_state[k]
+            if not isinstance(src_t, torch.Tensor) or tuple(src_t.shape) != tuple(expected_t.shape):
+                raise ValueError(
+                    f"obs_norm shape mismatch for {k!r}: "
+                    f"checkpoint={tuple(src_t.shape) if isinstance(src_t, torch.Tensor) else type(src_t).__name__}, "
+                    f"expected={tuple(expected_t.shape)}."
+                )
+            if not bool(torch.isfinite(src_t).all()):
+                raise ValueError(f"Non-finite values in warm-start obs_norm buffer {k!r}.")
+
+        self.model.actor.layers.load_state_dict(actor_layers_state, strict=True)
+        self.obs_norm.load_state_dict(obs_norm_state, strict=True)
+        with torch.no_grad():
+            self.model.actor.std.fill_(target_std)
