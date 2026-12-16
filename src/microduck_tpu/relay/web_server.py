@@ -1559,10 +1559,18 @@ class LiveSimController:
             self._last_summary = f'"{inp_label}" → {outcome}'
 
             all_rejected = bool(records) and all(not r.accepted for r in records)
+            base_spoken = turn.spoken_text
+            if not base_spoken:
+                for rec in records:
+                    if rec.tool == "speak" and rec.accepted:
+                        txt = str(rec.args.get("text", "")).strip()
+                        if txt:
+                            base_spoken = txt
+                            break
             spoken = (
                 f"Cannot run that right now ({records[0].reason})."
                 if all_rejected
-                else turn.spoken_text
+                else base_spoken
             )
             result = {
                 "type": "turn_result",

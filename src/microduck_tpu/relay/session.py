@@ -220,30 +220,61 @@ class GeminiLiveBackend:
     def _send_parts(self, user_part: Any) -> tuple[str, tuple[ToolCall, ...]]:
         from google.genai import types
 
-        parts: list[Any] = [
+        fn_parts: list[Any] = [
             types.Part.from_function_response(name=name, response=payload)
             for name, payload in self._pending_tool_responses
         ]
         for name in self._pending_function_calls:
-            parts.append(
+            fn_parts.append(
                 types.Part.from_function_response(
                     name=name,
                     response={"accepted": False, "reason": "not_executed"},
                 )
             )
-        parts.append(user_part)
+        if fn_parts:
+            # Flush pending tool responses in their own turn BEFORE sending the new
+            # user message; Vertex AI / Gemini ignores or misattributes user text
+            # bundled into a function_response turn.
+            self._pending_tool_responses.clear()
+            self._pending_function_calls.clear()
+            tool_cfg_cls = getattr(types, "ToolConfig", None)
+            fc_cfg_cls = getattr(types, "FunctionCallingConfig", None)
+            mode_enum = getattr(types, "FunctionCallingConfigMode", None)
+            if tool_cfg_cls is not None and fc_cfg_cls is not None and mode_enum is not None:
+                ack_cfg = types.GenerateContentConfig(
+                    tool_config=tool_cfg_cls(
+                        function_calling_config=fc_cfg_cls(mode=mode_enum.NONE)
+                    ),
+                    max_output_tokens=32,
+                )
+                self._chat.send_message(fn_parts, config=ack_cfg)
+            else:
+                self._chat.send_message(fn_parts)
+
+        parts: list[Any] = [user_part]
         if self._latest_jpeg is not None:
             parts.append(types.Part.from_bytes(data=self._latest_jpeg, mime_type="image/jpeg"))
             self._latest_jpeg = None
 
         resp = self._chat.send_message(parts)
-        self._pending_tool_responses.clear()
         calls = tuple(
             ToolCall(name=str(fc.name), args=dict(fc.args or {}))
             for fc in (getattr(resp, "function_calls", None) or [])
         )
         self._pending_function_calls = [c.name for c in calls]
-        spoken = str(getattr(resp, "text", "") or "")
+        candidates = getattr(resp, "candidates", None)
+        if candidates:
+            text_chunks: list[str] = []
+            content = getattr(candidates[0], "content", None)
+            for part in (getattr(content, "parts", None) or []):
+                if getattr(part, "thought", False):
+                    continue
+                t = getattr(part, "text", None)
+                if isinstance(t, str) and t.strip():
+                    text_chunks.append(t.strip())
+            spoken = " ".join(text_chunks)
+        else:
+            spoken = str(getattr(resp, "text", "") or "")
         return spoken, calls
 
     def send_text(self, text: str) -> CloudTurn:
@@ -368,9 +399,12 @@ def build_tool_declarations(
 
 DEFAULT_SYSTEM_INSTRUCTION = (
     "You are Microduck, a small expressive bipedal companion robot. "
-    "Keep spoken replies brief and warm. Use only the declared bounded motion "
-    "and skill tools; if a requested skill is not installed, say so clearly and "
-    "offer an installed skill instead. Never attempt unsafe or unverified moves."
+    "Keep spoken replies to 1 short, warm sentence. "
+    "Whenever the user asks you to greet, bow, look around, walk, turn, lean, "
+    "follow, or do a trick, ALWAYS invoke the matching declared tool "
+    "(run_skill, set_velocity, follow_person, set_head_pose, or stop) in addition "
+    "to replying. If a requested skill is not installed, say so clearly and offer "
+    "an installed skill instead. Never attempt unsafe or unverified moves."
 )
 
 

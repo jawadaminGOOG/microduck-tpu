@@ -603,14 +603,16 @@ def test_gemini_live_backend_wav_jpeg_and_function_response(monkeypatch: pytest.
     assert sent_messages[0][0]["data"][:4] == b"RIFF"
     assert sent_messages[0][1] == {"kind": "bytes", "data": b"jpg1", "mime_type": "image/jpeg"}
 
-    # Next turn prepends function_response for the pending tool call.
+    # Next turn flushes function_response in its own dedicated turn BEFORE the new user text.
     sess.handle_utterance("thanks", posture="standing")
-    assert sent_messages[1][0] == {
-        "kind": "fn_resp",
-        "name": "stop",
-        "response": {"accepted": True, "reason": "ok"},
-    }
-    assert sent_messages[1][1] == "thanks"
+    assert sent_messages[1] == [
+        {
+            "kind": "fn_resp",
+            "name": "stop",
+            "response": {"accepted": True, "reason": "ok"},
+        }
+    ]
+    assert sent_messages[2] == ["thanks"]
 
     sess.close()
     assert closed["called"] is True

@@ -163,9 +163,19 @@ function speakText(text) {
 }
 
 function captureSnapshotB64() {
-  if (!appState.snapEnabled || appState.rendererMode !== 'webgl') return null;
+  if (!appState.snapEnabled) return null;
   try {
-    const dataUrl = ui.stageCanvas.toDataURL('image/jpeg', 0.72);
+    let dataUrl = '';
+    if (appState.rendererMode === 'webgl') {
+      dataUrl = ui.stageCanvas.toDataURL('image/jpeg', 0.72);
+    } else if (ui.stageMjpeg && ui.stageMjpeg.naturalWidth > 0 && ui.stageMjpeg.naturalHeight > 0) {
+      const c = document.createElement('canvas');
+      c.width = ui.stageMjpeg.naturalWidth;
+      c.height = ui.stageMjpeg.naturalHeight;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(ui.stageMjpeg, 0, 0);
+      dataUrl = c.toDataURL('image/jpeg', 0.72);
+    }
     const idx = dataUrl.indexOf(',');
     return idx >= 0 ? dataUrl.slice(idx + 1) : null;
   } catch {
