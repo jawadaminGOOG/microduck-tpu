@@ -323,13 +323,36 @@ def build_tool_declarations(
     return [
         {
             "name": "set_velocity",
-            "description": "Command bounded walking velocity (m/s, rad/s). Clamped and ToF-gated onboard.",
+            "description": (
+                "Command bounded walking velocity (m/s, rad/s). Clamped and ToF-gated onboard. "
+                "The walking policy has a standstill deadband below |vx| < 0.17 m/s and |vy| < 0.16 m/s; "
+                "use vx=0.23 for normal walk forward, vx=0.18 for slow walk, vx=0.28 for fast walk, "
+                "vx=-0.20 for walk backward, vy=±0.18 for strafe left/right, and wz=±0.75 for turn left/right."
+            ),
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "vx": {"type": "NUMBER", "description": f"Forward speed in m/s ({lim.min_vx} to {lim.max_vx})."},
-                    "vy": {"type": "NUMBER", "description": f"Lateral speed in m/s ({-lim.max_vy} to {lim.max_vy})."},
-                    "wz": {"type": "NUMBER", "description": f"Yaw rate in rad/s ({-lim.max_wz} to {lim.max_wz})."},
+                    "vx": {
+                        "type": "NUMBER",
+                        "description": (
+                            f"Forward speed in m/s ({lim.min_vx} to {lim.max_vx}). "
+                            "Use 0.23 normal, 0.18 slow, 0.28 fast, -0.20 backward (never between -0.16 and +0.16)."
+                        ),
+                    },
+                    "vy": {
+                        "type": "NUMBER",
+                        "description": (
+                            f"Lateral speed in m/s ({-lim.max_vy} to {lim.max_vy}). "
+                            "Use +0.18 strafe left, -0.18 strafe right."
+                        ),
+                    },
+                    "wz": {
+                        "type": "NUMBER",
+                        "description": (
+                            f"Yaw rate in rad/s ({-lim.max_wz} to {lim.max_wz}). "
+                            "Use +0.75 turn left, -0.75 turn right."
+                        ),
+                    },
                 },
                 "required": ["vx"],
             },
@@ -342,7 +365,10 @@ def build_tool_declarations(
                 "properties": {
                     "vx": {
                         "type": "NUMBER",
-                        "description": f"Non-negative forward speed (0.0 to {lim.max_vx:.2f} m/s).",
+                        "description": (
+                            f"Non-negative forward speed (0.0 to {lim.max_vx:.2f} m/s; "
+                            "use 0.22 normal, >=0.16 to clear standstill deadband)."
+                        ),
                     },
                     "wz": {
                         "type": "NUMBER",
@@ -403,8 +429,11 @@ DEFAULT_SYSTEM_INSTRUCTION = (
     "Whenever the user asks you to greet, bow, look around, walk, turn, lean, "
     "follow, or do a trick, ALWAYS invoke the matching declared tool "
     "(run_skill, set_velocity, follow_person, set_head_pose, or stop) in addition "
-    "to replying. If a requested skill is not installed, say so clearly and offer "
-    "an installed skill instead. Never attempt unsafe or unverified moves."
+    "to replying. Each velocity command automatically times out after a few seconds, "
+    "so if the user repeats a command like 'walk forward' or 'turn left', ALWAYS call "
+    "the tool again rather than assuming you are still moving. If a requested skill is "
+    "not installed, say so clearly and offer an installed skill instead. Never attempt "
+    "unsafe or unverified moves."
 )
 
 

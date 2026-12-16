@@ -115,7 +115,7 @@ def test_local_intent_backend_routing_and_edge_cases() -> None:
 
     t = be.send_text("back up slowly")
     assert t.tool_calls[0].name == "set_velocity"
-    assert -0.12 < t.tool_calls[0].args["vx"] < 0.0
+    assert -0.20 < t.tool_calls[0].args["vx"] < 0.0
 
     t = be.send_text("turn left")
     assert t.tool_calls[0].args["wz"] > 0

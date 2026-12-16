@@ -767,16 +767,16 @@ def test_local_intent_backend_routing_and_safety():
 
     # walk left / walk right map to strafe, not forward walk, and respect speed_scale.
     t_wl = be.send_text("walk left slowly")
-    assert t_wl.tool_calls == (ToolCall("set_velocity", {"vx": 0.0, "vy": round(0.14 * 0.6, 3), "wz": 0.0}),)
+    assert t_wl.tool_calls == (ToolCall("set_velocity", {"vx": 0.0, "vy": round(0.18 * 0.80, 3), "wz": 0.0}),)
     t_wr = be.send_text("walk right")
-    assert t_wr.tool_calls == (ToolCall("set_velocity", {"vx": 0.0, "vy": -0.14, "wz": 0.0}),)
+    assert t_wr.tool_calls == (ToolCall("set_velocity", {"vx": 0.0, "vy": -0.18, "wz": 0.0}),)
 
     # spin and follow apply speed_scale and default_walk_vx.
     t_sp = be.send_text("spin fast")
     assert t_sp.tool_calls == (ToolCall("set_velocity", {"vx": 0.0, "vy": 0.0, "wz": round(0.75 * 1.35, 3)}),)
     t_fw = be.send_text("follow me slowly left")
     assert t_fw.tool_calls == (
-        ToolCall("follow_person", {"vx": round(0.25 * 0.6, 3), "wz": round(0.45 * 0.6, 3)}),
+        ToolCall("follow_person", {"vx": round(0.25 * 0.80, 3), "wz": round(0.45 * 0.80, 3)}),
     )
     assert be.last_duration_hint_s == 3.5
 

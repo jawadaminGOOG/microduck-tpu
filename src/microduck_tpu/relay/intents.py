@@ -74,9 +74,9 @@ class LocalIntentBackend:
     def __init__(
         self,
         *,
-        default_walk_vx: float = 0.20,
-        default_back_vx: float = -0.12,
-        default_strafe_vy: float = 0.14,
+        default_walk_vx: float = 0.23,
+        default_back_vx: float = -0.20,
+        default_strafe_vy: float = 0.18,
         default_turn_wz: float = 0.75,
         default_hold_s: float = 2.4,
     ) -> None:
@@ -184,7 +184,7 @@ class LocalIntentBackend:
         # Speed modifier shared by follow and locomotion commands.
         speed_scale = 1.0
         if _has_any(norm, ("slow", "slowly", "gentle", "carefully")):
-            speed_scale = 0.6
+            speed_scale = 0.80
         elif _has_any(norm, ("fast", "faster", "quick", "quickly", "run")):
             speed_scale = 1.35
 
@@ -260,9 +260,11 @@ class LocalIntentBackend:
         # 7. Locomotion: backward, turn, strafe, forward
         if _has_any(norm, ("walk back", "walk backward", "walk backwards", "step back", "back up", "go back", "reverse", "backward", "backwards")):
             self.last_duration_hint_s = _extract_duration(raw, default=2.5)
+            # Keep backward speed within the policy's stable reverse band ([-0.20, -0.17]).
+            back_vx = round(min(-0.17, self.default_back_vx * speed_scale), 3) if speed_scale < 1.0 else round(self.default_back_vx * speed_scale, 3)
             return CloudTurn(
                 spoken_text="Backing up carefully.",
-                tool_calls=(ToolCall("set_velocity", {"vx": round(self.default_back_vx * speed_scale, 3), "vy": 0.0, "wz": 0.0}),),
+                tool_calls=(ToolCall("set_velocity", {"vx": back_vx, "vy": 0.0, "wz": 0.0}),),
             )
 
         if _has_any(norm, ("turn left", "spin left", "rotate left", "go left")):
