@@ -163,6 +163,7 @@ def _cmd_sweep(args: argparse.Namespace) -> dict[str, Any]:
         timeout_s=args.timeout_s,
         max_wall_s=args.max_wall_s,
         log_every=args.log_every,
+        export_every_iters=args.export_every_iters,
         seed_base=args.seed,
         assets_dir=args.assets_dir,
     )
@@ -379,6 +380,7 @@ def main(argv: list[str] | None = None) -> Any:
     sw.add_argument("--timeout-s", type=float, default=1800.0)
     sw.add_argument("--max-wall-s", type=float, default=0.0)
     sw.add_argument("--log-every", type=int, default=50)
+    sw.add_argument("--export-every-iters", type=int, default=0)
     sw.add_argument("--seed", type=int, default=100)
     sw.add_argument("--assets-dir", default=None)
 

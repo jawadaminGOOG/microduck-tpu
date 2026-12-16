@@ -1010,3 +1010,147 @@ def test_declarative_trick_env_penalties_strictly_non_positive():
     bad_tel = _dummy_telemetry(survived=False, fell_at_s=0.5)
     sc = scorer.score(spec, bad_tel, evaluate_telemetry_safety(bad_tel))
     assert sc.score_0_100 == 0.0
+
+
+def test_marketplace_specs_new_primitives_env_and_scorer(tmp_path: Path):
+    from microduck_tpu.factory.proposer import marketplace_seed_specs
+    from microduck_tpu.factory.runner import run_parallel_sweep
+    from microduck_tpu.factory.schema import save_trick_spec
+
+    mkt = {s.name: s for s in marketplace_seed_specs()}
+    assert set(mkt) == {"running", "happy-hop", "moonwalk", "squat", "one-legged-bow"}
+
+    # Validate bounds, bool, and NaN rejection on new target fields.
+    base = mkt["running"].to_dict()
+    for field_name, bad_val in (
+        ("target_vx_mps", 0.99),
+        ("target_vx_mps", -0.99),
+        ("target_vx_mps", True),
+        ("target_vx_mps", float("nan")),
+        ("air_time_min_s", 0.01),
+        ("air_time_min_s", 0.50),
+        ("air_time_min_s", False),
+        ("hop_height_m", -0.01),
+        ("hop_height_m", 0.10),
+        ("hop_height_m", float("inf")),
+    ):
+        bad = json.loads(json.dumps(base))
+        bad["targets"][field_name] = bad_val
+        with pytest.raises(TrickSpecError, match=field_name):
+            parse_trick_spec(bad)
+
+    # export_every_iters validation AND positive forwarding on run_parallel_sweep & CLI.
+    for bad_every in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="export_every_iters"):
+            run_parallel_sweep(
+                [mkt["squat"]],
+                work_dir=tmp_path / "w",
+                export_root=str(tmp_path / "e"),
+                device="cpu",
+                export_every_iters=bad_every,  # type: ignore[arg-type]
+            )
+
+    probe_script = tmp_path / "probe_train.py"
+    argv_log = tmp_path / "probe_argv.json"
+    probe_script.write_text(
+        "import json, sys\n"
+        f"open({str(argv_log)!r}, 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    run_parallel_sweep(
+        [mkt["squat"]],
+        work_dir=tmp_path / "w_pos",
+        export_root=str(tmp_path / "e_pos"),
+        device="cpu",
+        num_cores=1,
+        export_every_iters=50,
+        train_script=probe_script,
+    )
+    argv_pos = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert "--export-every-iters" in argv_pos
+    assert argv_pos[argv_pos.index("--export-every-iters") + 1] == "50"
+
+    run_parallel_sweep(
+        [mkt["squat"]],
+        work_dir=tmp_path / "w_zero",
+        export_root=str(tmp_path / "e_zero"),
+        device="cpu",
+        num_cores=1,
+        export_every_iters=0,
+        train_script=probe_script,
+    )
+    argv_zero = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert "--export-every-iters" not in argv_zero
+
+    # CLI sweep --export-every-iters wiring check.
+    cli = _load_cli_module()
+    captured: dict[str, Any] = {}
+
+    def _fake_sweep(specs_in, **kw):
+        captured["export_every_iters"] = kw["export_every_iters"]
+        return []
+
+    spec_dir = tmp_path / "cli_specs"
+    spec_dir.mkdir()
+    save_trick_spec(mkt["squat"], spec_dir / "squat.json")
+    orig_sweep = cli.run_parallel_sweep
+    cli.run_parallel_sweep = _fake_sweep
+    try:
+        cli.main(
+            [
+                "sweep",
+                "--specs-dir",
+                str(spec_dir),
+                "--export-root",
+                str(tmp_path / "cli_exp"),
+                "--device",
+                "cpu",
+                "--export-every-iters",
+                "50",
+            ]
+        )
+    finally:
+        cli.run_parallel_sweep = orig_sweep
+    assert captured["export_every_iters"] == 50
+
+    # KinematicRubricScorer sensitivity on linear_vx_target & periodic_hop_height + NaN/negative guards.
+    rubric = KinematicRubricScorer()
+    stand = _dummy_segment("Stand", target_twist=(0.0, 0.0, 0.0))
+    unwind = _dummy_segment("Unwind", target_twist=(0.0, 0.0, 0.0))
+
+    tel_run_hit = _dummy_telemetry(
+        segments=[stand, _dummy_segment("Hold", mean_vx=mkt["running"].targets.target_vx_mps), unwind]
+    )
+    tel_run_miss = _dummy_telemetry(segments=[stand, _dummy_segment("Hold", mean_vx=0.0), unwind])
+    sc_run_hit = rubric.score(mkt["running"], tel_run_hit, evaluate_telemetry_safety(tel_run_hit))
+    sc_run_miss = rubric.score(mkt["running"], tel_run_miss, evaluate_telemetry_safety(tel_run_miss))
+    assert sc_run_hit.score_0_100 - sc_run_miss.score_0_100 > 10.0
+
+    tel_hop_hit = _dummy_telemetry(segments=[stand, _dummy_segment("Hold", max_foot_z=0.03), unwind])
+    tel_hop_miss = _dummy_telemetry(segments=[stand, _dummy_segment("Hold", max_foot_z=0.0), unwind])
+    tel_hop_neg = _dummy_telemetry(segments=[stand, _dummy_segment("Hold", max_foot_z=-0.05), unwind])
+    tel_hop_nan = _dummy_telemetry(segments=[stand, _dummy_segment("Hold", max_foot_z=float("nan")), unwind])
+    sc_hop_hit = rubric.score(mkt["happy-hop"], tel_hop_hit, evaluate_telemetry_safety(tel_hop_hit))
+    sc_hop_miss = rubric.score(mkt["happy-hop"], tel_hop_miss, evaluate_telemetry_safety(tel_hop_miss))
+    sc_hop_neg = rubric.score(mkt["happy-hop"], tel_hop_neg, evaluate_telemetry_safety(tel_hop_neg))
+    sc_hop_nan = rubric.score(mkt["happy-hop"], tel_hop_nan, evaluate_telemetry_safety(tel_hop_nan))
+    assert sc_hop_hit.score_0_100 - sc_hop_miss.score_0_100 > 15.0
+    assert sc_hop_neg.score_0_100 == pytest.approx(sc_hop_miss.score_0_100)
+    assert sc_hop_nan.score_0_100 == 0.0 and sc_hop_nan.breakdown == {"non_finite": 0.0}
+
+    # Step DeclarativeTrickEnv on new dynamic primitives (running & happy-hop) if assets exist.
+    try:
+        resolve_assets_dir()
+    except FileNotFoundError:
+        return
+    for name, prim in (("running", "linear_vx_target"), ("happy-hop", "periodic_hop_height")):
+        sp = mkt[name]
+        env = DeclarativeTrickEnv(trick_spec=sp, envs=1, collision_mode="primitive", nominal=True)
+        st0 = jax.jit(env.reset)(jax.random.PRNGKey(0))
+        st1 = jax.jit(env.step)(st0, jnp.zeros((15,), dtype=jnp.float32))
+        py_m = {k: float(v) for k, v in st1.metrics.items()}
+        assert verify_penalty_signs(py_m) == []
+        w = sp.reward_weights[prim]
+        assert 0.0 <= py_m[f"reward/{prim}"] <= w + 1e-5
+        if "gait_air_time" in sp.reward_weights:
+            assert 0.0 <= py_m["reward/gait_air_time"] <= sp.reward_weights["gait_air_time"] + 1e-5

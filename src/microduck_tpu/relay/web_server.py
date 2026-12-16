@@ -100,6 +100,74 @@ ALLOWED_FONT_SUFFIXES: dict[str, str] = {
 PREVIEW_BADGE = "UNAPPROVED · SIM ONLY"
 OBSTACLE_MIN_X_M = 0.25
 OBSTACLE_MAX_X_M = 1.50
+MAX_ACTION_QUEUE_STEPS = 8
+QUEUE_SETTLE_S = 0.65
+TOF_ADVANCE_HOLD_S = 0.35
+_BLOCKING_TOOLS = frozenset({"set_velocity", "follow_person", "run_skill"})
+
+
+@dataclass(frozen=True)
+class _QueuedStep:
+    """Single validated step waiting in ``LiveSimController``'s sequential action queue."""
+
+    call: ToolCall
+    duration_s: float | None
+    label: str
+
+
+def _format_tool_label(call: ToolCall) -> str:
+    """Concise human-readable label for a tool call in UI captions and queue previews."""
+    args = call.args if isinstance(call.args, dict) else {}
+    if call.name == "run_skill":
+        return str(args.get("name", "skill"))
+    if call.name == "follow_person":
+        try:
+            vx = float(args.get("vx", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return "follow"
+        return "follow (blocked)" if vx < 0.0 else "follow"
+    if call.name == "set_velocity":
+        try:
+            vx = float(args.get("vx", 0.0) or 0.0)
+            vy = float(args.get("vy", 0.0) or 0.0)
+            wz = float(args.get("wz", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return "move"
+        parts: list[str] = []
+        if vx > 0.02:
+            parts.append("walk forward")
+        elif vx < -0.02:
+            parts.append("walk back")
+        if vy > 0.02:
+            parts.append("strafe left")
+        elif vy < -0.02:
+            parts.append("strafe right")
+        if wz > 0.05:
+            parts.append("turn left")
+        elif wz < -0.05:
+            parts.append("turn right")
+        return " + ".join(parts) if parts else "hold"
+    if call.name == "set_head_pose":
+        return "head pose"
+    if call.name == "stop":
+        return "stop"
+    if call.name == "speak":
+        return "speak"
+    return call.name
+
+
+def _extract_call_duration_s(call: ToolCall, fallback: float | None) -> float | None:
+    """Read optional validated ``duration_s`` from a tool call, falling back to backend hint."""
+    if isinstance(call.args, dict) and call.args.get("duration_s") is not None:
+        raw = call.args["duration_s"]
+        if not isinstance(raw, bool):
+            try:
+                val = float(raw)
+                if math.isfinite(val) and val > 0.0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    return fallback
 
 
 def default_threejs_dir(repo_root: Path | None = None) -> Path:
@@ -163,7 +231,12 @@ class LoadedSkill:
         }
 
 
-def _skill_spec_from_manifest(manifest: dict[str, Any], *, fallback_name: str) -> tuple[SkillSpec, str]:
+def _skill_spec_from_manifest(
+    manifest: dict[str, Any],
+    *,
+    fallback_name: str,
+    tof_forward_guard: bool = False,
+) -> tuple[SkillSpec, str]:
     name = str(manifest.get("name") or fallback_name).strip()
     if not NAME_RE.fullmatch(name):
         raise ValueError(f"Invalid skill name {name!r}; must match {NAME_RE.pattern}.")
@@ -194,8 +267,39 @@ def _skill_spec_from_manifest(manifest: dict[str, Any], *, fallback_name: str) -
         default_hold_s=2.4,
         unwind_s=unwind_s,
         duration_s=duration_s,
+        tof_forward_guard=bool(tof_forward_guard or manifest.get("tof_forward_guard") is True),
     )
     return spec, desc
+
+
+def _detect_forward_skill(skill_dir: Path, *, expected_spec_sha256: str | None = None) -> bool:
+    """Return True if ``trick_spec.json`` declares positive forward target velocity."""
+    spec_path = skill_dir / "trick_spec.json"
+    if not spec_path.exists() and not spec_path.is_symlink():
+        return False
+    if expected_spec_sha256 is not None:
+        raw, _ = _read_regular_no_symlink(spec_path, label="trick_spec.json")
+        from microduck_tpu.factory.schema import parse_trick_spec
+
+        spec_obj = parse_trick_spec(json.loads(raw.decode("utf-8")))
+        if spec_obj.sha256() != expected_spec_sha256:
+            raise ValueError(f"Skill {skill_dir.name!r} trick_spec.json SHA-256 mismatch vs approval.json.")
+        return spec_obj.targets.target_vx_mps > 0.05
+    if spec_path.is_symlink() or not spec_path.is_file():
+        return False
+    try:
+        raw, _ = _read_regular_no_symlink(spec_path, label="trick_spec.json")
+        data = json.loads(raw.decode("utf-8"))
+        targets = data.get("targets") if isinstance(data, dict) else None
+        vx = targets.get("target_vx_mps", 0.0) if isinstance(targets, dict) else 0.0
+        return (
+            not isinstance(vx, bool)
+            and isinstance(vx, (int, float))
+            and math.isfinite(float(vx))
+            and float(vx) > 0.05
+        )
+    except (OSError, TypeError, ValueError, UnicodeDecodeError):
+        return False
 
 
 def load_skill_bank(bank_dir: str | Path) -> list[LoadedSkill]:
@@ -277,7 +381,15 @@ def load_skill_bank(bank_dir: str | Path) -> list[LoadedSkill]:
         manifest = json.loads(man_raw.decode("utf-8"))
         if not isinstance(manifest, dict):
             raise TypeError(f"manifest.json for {child.name!r} must be a JSON object.")
-        spec, desc = _skill_spec_from_manifest(manifest, fallback_name=child.name)
+        expected_spec_sha = approval.get("spec_sha256")
+        spec, desc = _skill_spec_from_manifest(
+            manifest,
+            fallback_name=child.name,
+            tof_forward_guard=_detect_forward_skill(
+                child,
+                expected_spec_sha256=expected_spec_sha if isinstance(expected_spec_sha, str) else None,
+            ),
+        )
         loaded.append(
             LoadedSkill(
                 name=spec.name,
@@ -327,7 +439,13 @@ def load_preview_candidates(candidates_dir: str | Path) -> list[LoadedSkill]:
         manifest = json.loads(man_raw.decode("utf-8"))
         if not isinstance(manifest, dict):
             raise TypeError(f"manifest.json for preview candidate {child.name!r} must be a JSON object.")
-        spec, desc = _skill_spec_from_manifest(manifest, fallback_name=child.name)
+        spec, desc = _skill_spec_from_manifest(
+            manifest,
+            fallback_name=child.name,
+            tof_forward_guard=_detect_forward_skill(child) or (
+                bundle != child and _detect_forward_skill(bundle)
+            ),
+        )
         loaded.append(
             LoadedSkill(
                 name=spec.name,
@@ -377,6 +495,10 @@ class VelocityLease:
     @property
     def active(self) -> bool:
         return self._active
+
+    @property
+    def vx(self) -> float:
+        return self._vx if self._active else 0.0
 
     def remaining_s(self, now: float) -> float:
         if not self._active:
@@ -826,6 +948,10 @@ class LiveSimController:
         self._last_client_hb: float = self._clock()
         self._prev_tof_band: str = "clear"
         self._prev_skill_key: tuple[str, str] = ("walk", "idle")
+        self._action_queue: deque[_QueuedStep] = deque()
+        self._queue_settle_until: float = 0.0
+        self._queue_tof_stop_since: float | None = None
+        self._queue_active_input: str = ""
         self._tick_times: deque[float] = deque(maxlen=60)
         self._measured_hz: float = 50.0
         self._last_reset_by: str = ""
@@ -870,6 +996,7 @@ class LiveSimController:
         with self._lock:
             self._epoch += 1
             self.lease.clear()
+            self._clear_queue()
             try:
                 self.session.close("server_shutdown")
             except Exception:
@@ -901,8 +1028,10 @@ class LiveSimController:
         with self._lock:
             self._client_ids.discard(client_id)
             self._event_listeners = [(lp, q) for (lp, q) in self._event_listeners if q is not queue]
-            if not self._client_ids and self.lease.clear():
-                self._record_audit("safety", "Velocity lease cleared (last browser disconnected)")
+            if not self._client_ids:
+                if self.lease.clear():
+                    self._record_audit("safety", "Velocity lease cleared (last browser disconnected)")
+                self._clear_queue("last browser disconnected")
 
     def note_heartbeat(self) -> None:
         with self._lock:
@@ -926,6 +1055,18 @@ class LiveSimController:
                 loop.call_soon_threadsafe(_put)
             except RuntimeError:
                 pass
+
+    def _clear_queue(self, reason: str | None = None) -> int:
+        """Clear pending queued choreography steps (caller holds ``self._lock``)."""
+        had = len(self._action_queue)
+        self._action_queue.clear()
+        self._queue_settle_until = 0.0
+        self._queue_tof_stop_since = None
+        if had > 0:
+            self._queue_active_input = ""
+            if reason:
+                self._record_audit("info", f"Action queue cleared ({had} pending: {reason})")
+        return had
 
     def _record_audit(self, level: str, message: str, *, detail: dict[str, Any] | None = None) -> dict[str, Any]:
         # Caller holds self._lock.
@@ -991,6 +1132,7 @@ class LiveSimController:
                     "obstacle_max_x_m": OBSTACLE_MAX_X_M,
                     "lease_default_s": self.lease.default_duration_s,
                     "lease_max_s": self.lease.max_duration_s,
+                    "max_queue_steps": MAX_ACTION_QUEUE_STEPS,
                 },
                 "obstacle": {
                     "enabled": snap["obstacle_x_m"] is not None,
@@ -1033,20 +1175,24 @@ class LiveSimController:
                     self._measured_hz = (len(self._tick_times) - 1) / span
 
             # Client heartbeat guard: if no browser heartbeat for > timeout, clear lease
-            # so the onboard 0.35 s VelocityWatchdog stops the robot.
-            if self.lease.active and (
+            # and pending action queue so the onboard 0.35 s VelocityWatchdog stops the robot.
+            if (self.lease.active or self._action_queue) and (
                 not self._client_ids
                 or (now - self._last_client_hb) > self.client_heartbeat_timeout_s
             ):
-                self.lease.clear()
-                self._record_audit("safety", "Velocity lease cleared (browser heartbeat expired)")
+                if self.lease.clear():
+                    self._record_audit("safety", "Velocity lease cleared (browser heartbeat expired)")
+                self._clear_queue("browser heartbeat expired")
 
             close_reason = self.session.poll_timeouts()
             if close_reason is not None:
                 self._epoch += 1
                 self.lease.clear()
+                self._clear_queue(close_reason)
                 self._record_audit("info", f"Session closed ({close_reason}); REC LED off")
 
+            was_lease_active = self.lease.active
+            was_busy = was_lease_active or self.daemon.supervisor.skills.is_busy
             due = self.lease.due(now)
             if due is not None:
                 if (
@@ -1058,6 +1204,16 @@ class LiveSimController:
                     self.daemon.supervisor.submit_velocity(vx, vy, wz, mode=mode)
                 else:
                     self.lease.clear()
+            elif (
+                was_lease_active
+                and not self.lease.active
+                and not self.daemon.supervisor.estop.engaged
+                and not self.daemon.supervisor.skills.is_busy
+            ):
+                # Lease expired naturally: actively command zero twist so the
+                # robot ramps smoothly to a two-foot standstill immediately
+                # rather than coasting until VelocityWatchdog trips.
+                self.daemon.supervisor.submit_velocity(0.0, 0.0, 0.0, mode="manual")
 
             tick = self.daemon.tick()
             if tick.command.estop:
@@ -1074,7 +1230,10 @@ class LiveSimController:
             tof_active_context = (
                 not tick.command.estop
                 and tick.posture == "standing"
-                and tick.command.skill_phase == "idle"
+                and (
+                    tick.command.skill_phase == "idle"
+                    or any(r.startswith("tof_stop") for r in tick.command.reasons)
+                )
             )
             tof_band = "clear"
             if tof_active_context:
@@ -1099,6 +1258,12 @@ class LiveSimController:
                     self._prev_tof_band = tof_band
             else:
                 self._prev_tof_band = "clear"
+
+            # Advance sequential action queue (fail-closed on E-STOP/fall/session close).
+            is_busy = self.lease.active or self.daemon.supervisor.skills.is_busy
+            if was_busy and not is_busy and self._action_queue:
+                self._queue_settle_until = max(self._queue_settle_until, now + QUEUE_SETTLE_S)
+            self._advance_action_queue(now=now, posture=tick.posture, tof_band=tof_band)
 
             sk_key = (tick.command.policy, tick.command.skill_phase)
             if sk_key != self._prev_skill_key:
@@ -1155,10 +1320,80 @@ class LiveSimController:
                 "backend": self._active_backend_id,
                 "turn_busy": self._turn_busy,
                 "lease_remaining_s": round(self.lease.remaining_s(now), 2),
+                "queue_remaining": len(self._action_queue),
+                "queue_steps": [s.label for s in self._action_queue],
                 "last_summary": self._last_summary,
                 "xpos": xpos,
                 "xquat": xquat,
             }
+
+    def _advance_action_queue(self, *, now: float, posture: Posture, tof_band: str) -> None:
+        """Advance pending choreography steps one at a time through ``SafetySupervisor`` (caller holds ``self._lock``)."""
+        if not self._action_queue:
+            self._queue_tof_stop_since = None
+            return
+
+        if self.daemon.supervisor.estop.engaged or not self.session.is_open:
+            self._clear_queue("session inactive or estop")
+            return
+        if posture != "standing":
+            self._clear_queue(f"posture={posture}")
+            return
+
+        # If a forward-walking step is ToF-stopped by an obstacle, settle and advance
+        # to the next queued step (e.g. "walk forward, then bow" approaches and bows).
+        if self.lease.active and self.lease.vx > 0.0 and tof_band == "stop":
+            if self._queue_tof_stop_since is None:
+                self._queue_tof_stop_since = now
+            elif (now - self._queue_tof_stop_since) >= TOF_ADVANCE_HOLD_S:
+                self.lease.clear()
+                self.daemon.supervisor.submit_velocity(0.0, 0.0, 0.0, mode="manual")
+                self._queue_tof_stop_since = None
+                self._queue_settle_until = now + QUEUE_SETTLE_S
+                self._record_audit("info", "ToF STOP held — advancing to next queued step")
+            return
+        self._queue_tof_stop_since = None
+
+        if self.lease.active or self.daemon.supervisor.skills.is_busy:
+            return
+        if now < self._queue_settle_until:
+            return
+
+        if not self.session.refresh_activity():
+            self._epoch += 1
+            self.lease.clear()
+            reason = self.session.close_reason or "session_timeout"
+            self._clear_queue(reason)
+            self._record_audit("info", f"Session closed ({reason}); REC LED off")
+            return
+
+        step = self._action_queue.popleft()
+        rec = self.session.dispatch_tool(step.call, posture=posture)
+        self.session.audit_log.append(rec)
+        if not rec.accepted:
+            self._record_audit("block", f"Queued {rec.tool} blocked ({rec.reason})", detail=rec.args)
+            self._last_summary = f"Queue halted: {rec.tool} blocked ({rec.reason})"
+            self._clear_queue(f"step failed: {rec.reason}")
+            return
+
+        self._update_lease_from_records([rec], duration_hint_s=step.duration_s, now=now)
+        if "reverse_blocked" in rec.reason:
+            self._record_audit("block", "Queued vx < 0 blocked in follow_person (no rear ToF)", detail=rec.args)
+        else:
+            arg_s = ", ".join(f"{k}={v}" for k, v in rec.args.items())
+            self._record_audit("ok", f"Queue step: {rec.tool}({arg_s})" if arg_s else f"Queue step: {rec.tool}()")
+
+        if self._queue_active_input:
+            self._last_summary = f'"{self._queue_active_input}" → {step.label}'
+        else:
+            self._last_summary = f"Queue step → {step.label}"
+
+        if rec.tool == "stop":
+            self._clear_queue("stop step")
+        elif rec.tool in ("set_head_pose", "speak") and self._action_queue:
+            self._queue_settle_until = now + QUEUE_SETTLE_S
+        elif not self._action_queue:
+            self._queue_active_input = ""
 
     # ---- Operator & safety actions ----
 
@@ -1167,6 +1402,7 @@ class LiveSimController:
         with self._lock:
             self._epoch += 1
             self.lease.clear()
+            self._clear_queue("estop")
             self.daemon.supervisor.trigger_estop(clean)
             self.session.close("estop")
             try:
@@ -1185,6 +1421,7 @@ class LiveSimController:
             self.daemon.supervisor.estop.reset_local(operator=op)
             self._last_reset_by = op
             self.lease.clear()
+            self._clear_queue()
             if reset_pose:
                 self.body.reset()
                 self.daemon.reset_state()
@@ -1196,6 +1433,7 @@ class LiveSimController:
     def stop_motion(self) -> dict[str, Any]:
         with self._lock:
             self.lease.clear()
+            self._clear_queue("stop requested")
             self.daemon.supervisor.stop_motion()
             if not self.daemon.supervisor.estop.engaged:
                 self._last_summary = "Stop → holding position"
@@ -1207,6 +1445,7 @@ class LiveSimController:
         with self._lock:
             self._epoch += 1
             self.lease.clear()
+            self._clear_queue("reset")
             self.body.reset()
             self.daemon.reset_state()
             self._prev_tof_band = "clear"
@@ -1227,6 +1466,7 @@ class LiveSimController:
                 return {"ok": True, "session_open": False, "already_closed": True}
             self._epoch += 1
             self.lease.clear()
+            self._clear_queue(reason)
             self.daemon.supervisor.stop_motion()
             self.session.close(reason)
             self._record_audit("info", f"Session closed ({reason}); REC LED off")
@@ -1284,6 +1524,7 @@ class LiveSimController:
             if enabled and self.session.is_open:
                 self._epoch += 1
                 self.lease.clear()
+                self._clear_queue("rec_led_fault")
                 self.daemon.supervisor.stop_motion()
                 self.session.close("rec_led_fault_injected")
                 self._record_audit("block", "REC LED fault injected — active session closed fail-closed")
@@ -1304,6 +1545,7 @@ class LiveSimController:
                 return {"ok": True, "backend": backend_id}
             self._epoch += 1
             self.lease.clear()
+            self._clear_queue("backend_switch")
             self.daemon.supervisor.stop_motion()
             if self.session.is_open:
                 self.session.close("backend_switch")
@@ -1338,6 +1580,7 @@ class LiveSimController:
             )
             if rec.accepted:
                 self.lease.clear()
+                self._clear_queue(f"quick skill {skill_name}")
                 self._last_summary = f"Skill: {skill_name} → running"
                 self._record_audit("ok", f"run_skill({skill_name}) accepted")
             else:
@@ -1364,7 +1607,8 @@ class LiveSimController:
                 vx = float(rec.args.get("vx", 0.0))
                 vy = float(rec.args.get("vy", 0.0))
                 wz = float(rec.args.get("wz", 0.0))
-                self.lease.grant(vx, vy, wz, mode="manual", duration_s=duration_hint_s, now=now)
+                step_dur = _extract_call_duration_s(ToolCall(rec.tool, rec.args), duration_hint_s)
+                self.lease.grant(vx, vy, wz, mode="manual", duration_s=step_dur, now=now)
             elif rec.tool == "follow_person":
                 vx = float(rec.args.get("vx", 0.0))
                 wz = float(rec.args.get("wz", 0.0))
@@ -1372,7 +1616,103 @@ class LiveSimController:
                     # Keep the blocked reverse visible; do not lease forward/reverse motion.
                     self.lease.clear()
                 else:
-                    self.lease.grant(vx, 0.0, wz, mode="follow_person", duration_s=duration_hint_s, now=now)
+                    step_dur = _extract_call_duration_s(ToolCall(rec.tool, rec.args), duration_hint_s)
+                    self.lease.grant(vx, 0.0, wz, mode="follow_person", duration_s=step_dur, now=now)
+
+    def _apply_turn_with_queue(
+        self,
+        turn: CloudTurn,
+        *,
+        duration_hint_s: float | None,
+        now: float,
+        input_label: str,
+    ) -> list[DispatchRecord]:
+        """Dispatch step 0 immediately and enqueue remaining validated steps sequentially (caller holds ``self._lock``)."""
+        self.session.note_spoken_text(turn.spoken_text)
+
+        # Any turn containing a non-speak action (or ending the session) replaces any pending queue.
+        if turn.end_session or any(c.name != "speak" for c in turn.tool_calls):
+            self._clear_queue("replaced by new command")
+
+        records: list[DispatchRecord] = []
+        has_blocking = False
+        halt_reason: str | None = None
+        action_steps = 0
+        queued_idx = 0
+        posture = self.daemon.last_posture
+
+        for call in turn.tool_calls:
+            raw_args = dict(call.args) if isinstance(call.args, dict) else {}
+            if halt_reason is not None:
+                records.append(DispatchRecord(call.name, False, halt_reason, raw_args))
+                continue
+
+            # If a motion command arrives while an onboard skill is active/unwinding,
+            # queue it (and any follow-on steps) behind the active skill instead of
+            # dropping step 0 and failing step 1 with skill_busy.
+            queue_behind_skill = (
+                not has_blocking
+                and not turn.end_session
+                and self.daemon.supervisor.skills.is_busy
+                and call.name in ("set_velocity", "follow_person")
+            )
+            if queue_behind_skill:
+                has_blocking = True
+
+            # Enforce strict queue & total-step cap across ALL queued calls (including speak).
+            if (has_blocking and len(self._action_queue) >= MAX_ACTION_QUEUE_STEPS) or (
+                (has_blocking or call.name != "speak") and action_steps >= MAX_ACTION_QUEUE_STEPS
+            ):
+                records.append(DispatchRecord(call.name, False, "queue_limit_exceeded", raw_args))
+                continue
+
+            # If a blocking motion/skill step has already started and this turn is not
+            # immediately closing the session, validate and enqueue subsequent steps.
+            if has_blocking:
+                if turn.end_session:
+                    records.append(DispatchRecord(call.name, False, "session_ending", raw_args))
+                    continue
+                valid, reason, _ = self.session.validate_tool_call(call)
+                if not valid:
+                    records.append(DispatchRecord(call.name, False, reason, raw_args))
+                    continue
+                queued_idx += 1
+                action_steps += 1
+                step_dur = _extract_call_duration_s(call, duration_hint_s)
+                self._action_queue.append(
+                    _QueuedStep(call=call, duration_s=step_dur, label=_format_tool_label(call))
+                )
+                records.append(DispatchRecord(call.name, True, f"queued:step_{queued_idx}", raw_args))
+                if call.name == "stop":
+                    halt_reason = "halted_by_stop"
+                continue
+
+            # Execute immediately (step 0 or leading non-blocking head/speak calls).
+            rec = self.session.dispatch_tool(call, posture=posture)
+            records.append(rec)
+            if not rec.accepted:
+                if call.name in _BLOCKING_TOOLS and (
+                    rec.reason.startswith("skill_busy")
+                    or rec.reason.startswith("bad_entry_pose")
+                    or rec.reason.startswith("estop")
+                ):
+                    halt_reason = f"halted_by_error:{rec.reason}"
+                continue
+
+            if call.name != "speak":
+                action_steps += 1
+            step_dur = _extract_call_duration_s(call, duration_hint_s)
+            self._update_lease_from_records([rec], duration_hint_s=step_dur, now=now)
+            if call.name == "stop":
+                halt_reason = "halted_by_stop"
+            elif call.name == "run_skill" or (
+                call.name in ("set_velocity", "follow_person") and self.lease.active
+            ):
+                has_blocking = True
+
+        self._queue_active_input = input_label if self._action_queue else ""
+        self.session.submit_dispatch_records(records)
+        return records
 
     def _execute_turn_sync(
         self,
@@ -1395,11 +1735,13 @@ class LiveSimController:
             if timeout_reason is not None:
                 self._epoch += 1
                 self.lease.clear()
+                self._clear_queue(timeout_reason)
                 self._record_audit("info", f"Session closed ({timeout_reason}); REC LED off")
 
             if self.session.is_open and not self.session.refresh_activity():
                 self._epoch += 1
                 self.lease.clear()
+                self._clear_queue(self.session.close_reason or "session_timeout")
                 self._record_audit("info", f"Session closed ({self.session.close_reason}); REC LED off")
 
             # Gate session open through RelaySession (fail-closed REC LED).
@@ -1454,6 +1796,7 @@ class LiveSimController:
                 if not self.session.is_open:
                     self._epoch += 1
                     self.lease.clear()
+                    self._clear_queue("snapshot_session_closed")
                     self._last_summary = f"Session closed during snapshot ({self.session.close_reason})"
                     self._record_audit("block", f"Session closed during snapshot ({self.session.close_reason})")
                     return {
@@ -1496,6 +1839,7 @@ class LiveSimController:
             if call_err is not None:
                 self._epoch += 1
                 self.lease.clear()
+                self._clear_queue("backend_error")
                 self.session.close("backend_error")
                 self._last_summary = f"Backend error: {call_err}"
                 self._record_audit("block", f"Backend error ({backend_id}): {call_err}")
@@ -1518,15 +1862,35 @@ class LiveSimController:
                 return empty_res
 
             now = self._clock()
+            inp_label = (text or "").strip() if text is not None else "voice clip"
+            if len(inp_label) > 48:
+                inp_label = inp_label[:45] + "..."
             duration_hint = getattr(backend, "last_duration_hint_s", None)
-            records = self.session.apply_turn(turn, posture=self.daemon.last_posture)
-            self._update_lease_from_records(records, duration_hint_s=duration_hint, now=now)
+            try:
+                records = self._apply_turn_with_queue(
+                    turn, duration_hint_s=duration_hint, now=now, input_label=inp_label
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._epoch += 1
+                self.lease.clear()
+                self._clear_queue("backend_error")
+                self._last_summary = f"Backend error: {exc}"
+                self._record_audit("block", f"Backend tool-result sync failed ({backend_id}): {exc}")
+                return {
+                    "type": "turn_result",
+                    "ok": False,
+                    "code": "backend_error",
+                    "reason": str(exc),
+                }
 
             for rec in records:
                 if not rec.accepted:
                     self._record_audit("block", f"{rec.tool} blocked ({rec.reason})", detail=rec.args)
                 elif "reverse_blocked" in rec.reason:
                     self._record_audit("block", "vx < 0 blocked in follow_person (no rear ToF)", detail=rec.args)
+                elif rec.reason.startswith("queued:"):
+                    arg_s = ", ".join(f"{k}={v}" for k, v in rec.args.items())
+                    self._record_audit("info", f"Queued {rec.tool}({arg_s})" if arg_s else f"Queued {rec.tool}()")
                 else:
                     arg_s = ", ".join(f"{k}={v}" for k, v in rec.args.items())
                     self._record_audit("ok", f"{rec.tool}({arg_s})" if arg_s else f"{rec.tool}()")
@@ -1534,18 +1898,18 @@ class LiveSimController:
             if turn.end_session:
                 self._epoch += 1
                 self.lease.clear()
+                self._clear_queue("backend_end_session")
                 self.session.close("backend_end_session")
                 self._record_audit("info", "Session closed by goodbye; REC LED off")
 
-            inp_label = (text or "").strip() if text is not None else "voice clip"
-            if len(inp_label) > 48:
-                inp_label = inp_label[:45] + "..."
             if records:
                 r0 = records[0]
                 if "reverse_blocked" in r0.reason:
                     outcome = "vx < 0 blocked (no rear ToF)"
                 elif not r0.accepted:
                     outcome = f"{r0.tool} blocked ({r0.reason})"
+                elif self._action_queue:
+                    outcome = _format_tool_label(ToolCall(r0.tool, r0.args))
                 elif r0.tool == "run_skill":
                     outcome = f"skill: {r0.args.get('name', '')}"
                 elif r0.tool == "set_velocity":
@@ -1583,6 +1947,7 @@ class LiveSimController:
                     {"tool": r.tool, "accepted": r.accepted, "reason": r.reason, "args": r.args}
                     for r in records
                 ],
+                "queued_steps": [s.label for s in self._action_queue],
                 "summary": self._last_summary,
             }
             self._emit_event(result)

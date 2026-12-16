@@ -844,3 +844,471 @@ def test_web_server_does_not_import_torch_or_jax() -> None:
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, check=False)
     assert proc.returncode == 0, proc.stderr
     assert "CLEAN" in proc.stdout
+
+
+class _RecordingScriptedBackend:
+    """Mock Gemini-style backend that returns scripted turns and records 1-to-1 tool results."""
+
+    backend_name = "recording_gemini"
+
+    def __init__(self, turns: dict[str, CloudTurn]) -> None:
+        self._turns = dict(turns)
+        self.tool_results_batches: list[list[Any]] = []
+
+    def open(self, *, tool_declarations: list[dict[str, Any]], system_instruction: str) -> None:
+        del tool_declarations, system_instruction
+
+    def send_text(self, text: str) -> CloudTurn:
+        return self._turns[text]
+
+    def send_audio_pcm(self, pcm16: bytes, sample_rate_hz: int = 16000) -> CloudTurn | None:
+        del pcm16, sample_rate_hz
+        return None
+
+    def send_video_jpeg(self, jpeg_bytes: bytes) -> None:
+        del jpeg_bytes
+
+    def submit_tool_results(self, records: list[Any]) -> None:
+        self.tool_results_batches.append(list(records))
+
+    def close(self) -> None:
+        pass
+
+
+@requires_assets
+def test_live_ui_multistep_action_queue_execution_and_preemption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from microduck_tpu.relay import web_server as ws_mod
+    from microduck_tpu.relay.safety import SkillSpec
+    from microduck_tpu.relay.web_server import (
+        MAX_ACTION_QUEUE_STEPS,
+        LoadedSkill,
+    )
+
+    # Zero-action dummy ONNX tips over after ~2.0 s; tighten settle pause so the
+    # 3-step state-machine check completes while the dummy policy is still upright.
+    monkeypatch.setattr(ws_mod, "QUEUE_SETTLE_S", 0.20)
+    QUEUE_SETTLE_S = ws_mod.QUEUE_SETTLE_S
+
+    walk = _write_zero_onnx(tmp_path / "walk.onnx")
+    bow = _write_zero_onnx(tmp_path / "bow.onnx")
+    now_box = [100.0]
+
+    def _clock() -> float:
+        return now_box[0]
+
+    loaded_bow = LoadedSkill(
+        name="greeting-bow",
+        onnx_path=bow,
+        spec=SkillSpec("greeting-bow", kind="perpetual", entry_pose="standing", default_hold_s=1.0, unwind_s=0.4),
+        approved=True,
+        preview_only=False,
+        description="Greeting bow",
+        source="test",
+    )
+
+    too_many = tuple(ToolCall("set_velocity", {"vx": 0.2, "duration_s": 0.6}) for _ in range(MAX_ACTION_QUEUE_STEPS + 2))
+    speak_flood = (
+        ToolCall("set_velocity", {"vx": 0.2, "duration_s": 0.6}),
+        *(ToolCall("speak", {"text": f"line {i}"}) for i in range(MAX_ACTION_QUEUE_STEPS + 3)),
+    )
+    rec_backend = _RecordingScriptedBackend(
+        {
+            "combo": CloudTurn(
+                spoken_text="Running your three-step combo!",
+                tool_calls=(
+                    ToolCall("set_velocity", {"vx": -0.22, "duration_s": 0.5}),
+                    ToolCall("set_velocity", {"wz": 0.75, "duration_s": 0.5}),
+                    ToolCall("run_skill", {"name": "greeting-bow", "hold_s": 0.6}),
+                ),
+            ),
+            "too_many": CloudTurn(spoken_text="Many steps!", tool_calls=too_many),
+            "speak_flood": CloudTurn(spoken_text="Chatty!", tool_calls=speak_flood),
+            "halt_on_stop": CloudTurn(
+                spoken_text="Stop!",
+                tool_calls=(
+                    ToolCall("set_velocity", {"vx": 0.2, "duration_s": 0.6}),
+                    ToolCall("stop", {}),
+                    ToolCall("run_skill", {"name": "greeting-bow"}),
+                ),
+            ),
+            "bad_queued_step": CloudTurn(
+                spoken_text="Invalid step!",
+                tool_calls=(
+                    ToolCall("set_velocity", {"vx": 0.2, "duration_s": 0.6}),
+                    ToolCall("run_skill", {"name": "nonexistent-skill"}),
+                    ToolCall("set_velocity", {"vx": float("nan")}),
+                    ToolCall("run_skill", {"name": "greeting-bow"}),
+                ),
+            ),
+            "skill_first_combo": CloudTurn(
+                spoken_text="Bow then walk!",
+                tool_calls=(
+                    ToolCall("run_skill", {"name": "greeting-bow"}),
+                    ToolCall("set_velocity", {"vx": 0.2, "duration_s": 0.6}),
+                    ToolCall("run_skill", {"name": "greeting-bow"}),
+                ),
+            ),
+            "move_then_bow": CloudTurn(
+                spoken_text="Walk then bow!",
+                tool_calls=(
+                    ToolCall("set_velocity", {"vx": 0.2, "duration_s": 0.6}),
+                    ToolCall("run_skill", {"name": "greeting-bow"}),
+                ),
+            ),
+            "goodbye_combo": CloudTurn(
+                spoken_text="Bye!",
+                tool_calls=(
+                    ToolCall("set_velocity", {"vx": 0.2, "duration_s": 1.0}),
+                    ToolCall("run_skill", {"name": "greeting-bow"}),
+                ),
+                end_session=True,
+            ),
+        }
+    )
+
+    ctrl = LiveSimController(
+        walk_onnx=walk,
+        skills=[loaded_bow],
+        backends={"local_intent": LocalIntentBackend(), "gemini_genai": rec_backend},
+        active_backend="gemini_genai",
+        assets_dir=_DEFAULT_ASSETS,
+        obstacle_x_m=None,
+        clock=_clock,
+        enable_mjpeg=False,
+        client_heartbeat_timeout_s=10.0,
+    )
+    ctrl.body.start()
+    try:
+        ctrl.client.connect()
+        ctrl.daemon.enable(kp=200)
+        # Register a dummy client so heartbeat stays valid while stepping deterministically.
+        ctrl._client_ids.add(1)
+        ctrl._last_client_hb = now_box[0]
+        ctrl._step_once()
+
+        # 1. Multi-step combo executes sequentially and reports 1-to-1 records to Gemini backend.
+        res = ctrl._execute_turn_sync(text="combo", trigger="text")
+        assert res["ok"] is True
+        assert [r["reason"] for r in res["records"]] == ["ok", "queued:step_1", "queued:step_2"]
+        assert res["queued_steps"] == ["turn left", "greeting-bow"]
+        assert len(rec_backend.tool_results_batches) == 1
+        assert len(rec_backend.tool_results_batches[0]) == 3
+        assert ctrl.lease.active is True and ctrl.lease.vx == pytest.approx(-0.22)
+
+        # Advance past step 0 (0.5 s) + settle (0.35 s) -> step 1 (turn left, wz=0.75) should start.
+        for _ in range(50):  # 1.0 s at 50 Hz
+            now_box[0] += 0.02
+            ctrl._last_client_hb = now_box[0]
+            ctrl._step_once()
+        st_mid = ctrl.get_latest_state()
+        assert st_mid is not None
+        assert st_mid["queue_remaining"] == 1
+        assert st_mid["queue_steps"] == ["greeting-bow"]
+        assert st_mid["cmd_twist"][2] > 0.2
+
+        # Advance past step 1 (0.5 s) + settle (0.35 s) -> step 2 (greeting-bow) should activate.
+        seen_bow = False
+        for _ in range(55):  # 1.1 s
+            now_box[0] += 0.02
+            ctrl._last_client_hb = now_box[0]
+            ctrl._step_once()
+            st = ctrl.get_latest_state()
+            if st and st["policy"] == "greeting-bow":
+                seen_bow = True
+                break
+        assert seen_bow is True
+        assert ctrl.get_latest_state()["queue_remaining"] == 0
+
+        # Let bow finish hold + unwind back to walk (or reset if dummy zero-ONNX tips after ~2 s).
+        ctrl.reset_sim()
+
+        # 2. Queue cap rejects steps beyond MAX_ACTION_QUEUE_STEPS.
+        res_cap = ctrl._execute_turn_sync(text="too_many", trigger="text")
+        accepted_cnt = sum(1 for r in res_cap["records"] if r["accepted"])
+        rejected_reasons = [r["reason"] for r in res_cap["records"] if not r["accepted"]]
+        assert accepted_cnt == MAX_ACTION_QUEUE_STEPS
+        assert rejected_reasons == ["queue_limit_exceeded", "queue_limit_exceeded"]
+        assert len(rec_backend.tool_results_batches[-1]) == MAX_ACTION_QUEUE_STEPS + 2
+
+        # 3. Stop preempts and clears remaining queue immediately.
+        ctrl.stop_motion()
+        ctrl._step_once()
+        assert ctrl.get_latest_state()["queue_remaining"] == 0
+
+        # 4. E-STOP clears remaining queue fail-closed.
+        ctrl._execute_turn_sync(text="combo", trigger="text")
+        assert len(ctrl._action_queue) == 2
+        ctrl.trigger_estop("test_estop")
+        assert len(ctrl._action_queue) == 0
+        ctrl.reset_estop(operator="tester", reset_pose=True)
+
+        # 5. Browser heartbeat expiry clears lease and queue.
+        ctrl._execute_turn_sync(text="combo", trigger="text")
+        assert len(ctrl._action_queue) == 2
+        now_box[0] += 11.0  # > 10.0 s client_heartbeat_timeout_s
+        ctrl._step_once()
+        assert len(ctrl._action_queue) == 0 and not ctrl.lease.active
+
+        # 6. Fallen posture aborts queue fail-closed.
+        ctrl._last_client_hb = now_box[0]
+        ctrl._execute_turn_sync(text="combo", trigger="text")
+        assert len(ctrl._action_queue) == 2
+        now_box[0] += 1.0 + QUEUE_SETTLE_S + 0.1
+        ctrl._last_client_hb = now_box[0]
+        with ctrl._lock:
+            ctrl._advance_action_queue(now=now_box[0], posture="fallen", tof_band="clear")
+        assert len(ctrl._action_queue) == 0
+
+        # 7. end_session=True closes session immediately and leaves 0 queued steps.
+        res_bye = ctrl._execute_turn_sync(text="goodbye_combo", trigger="text")
+        assert res_bye["end_session"] is True
+        assert ctrl.session.is_open is False
+        assert len(ctrl._action_queue) == 0
+
+        # 8. speak flood still respects MAX_ACTION_QUEUE_STEPS (bounded queue).
+        ctrl.reset_sim()
+        ctrl._step_once()
+        res_sp = ctrl._execute_turn_sync(text="speak_flood", trigger="text")
+        assert len(ctrl._action_queue) <= MAX_ACTION_QUEUE_STEPS
+        assert any(r["reason"] == "queue_limit_exceeded" for r in res_sp["records"])
+
+        # 9. Queued stop halts any subsequent calls in the same turn with halted_by_stop.
+        res_hs = ctrl._execute_turn_sync(text="halt_on_stop", trigger="text")
+        assert [r["reason"] for r in res_hs["records"]] == ["ok", "queued:step_1", "halted_by_stop"]
+        assert len(ctrl._action_queue) == 1
+
+        # 10. Invalid queued steps (unknown skill / NaN) rejected immediately; valid steps still queue.
+        res_bad = ctrl._execute_turn_sync(text="bad_queued_step", trigger="text")
+        assert [r["accepted"] for r in res_bad["records"]] == [True, False, False, True]
+        assert res_bad["records"][1]["reason"] == "unknown_skill:nonexistent-skill"
+        assert res_bad["records"][2]["reason"] == "non_finite_twist"
+        assert res_bad["queued_steps"] == ["greeting-bow"]
+
+        # 11. Multi-step turn starting with run_skill on bad_entry_pose halts ALL subsequent steps.
+        ctrl.stop_motion()
+        ctrl.daemon.last_posture = "sitting"
+        res_bp = ctrl._execute_turn_sync(text="skill_first_combo", trigger="text")
+        assert res_bp["records"][0]["accepted"] is False
+        assert res_bp["records"][0]["reason"].startswith("bad_entry_pose")
+        assert all(
+            not r["accepted"] and r["reason"].startswith("halted_by_error:bad_entry_pose")
+            for r in res_bp["records"][1:]
+        )
+        assert not ctrl.lease.active and len(ctrl._action_queue) == 0
+
+        # 12. Multi-step turn starting with set_velocity while a skill is busy queues behind active skill.
+        ctrl.daemon.last_posture = "standing"
+        assert ctrl.run_quick_skill("greeting-bow")["ok"] is True
+        assert ctrl.daemon.supervisor.skills.is_busy is True
+        res_busy = ctrl._execute_turn_sync(text="move_then_bow", trigger="text")
+        assert [r["reason"] for r in res_busy["records"]] == ["queued:step_1", "queued:step_2"]
+        assert res_busy["queued_steps"] == ["walk forward", "greeting-bow"]
+
+        # 13. Runtime step rejection inside _advance_action_queue halts and clears remaining queue.
+        ctrl.stop_motion()
+        ctrl.reset_sim()
+        ctrl._step_once()
+        ctrl._execute_turn_sync(text="move_then_bow", trigger="text")
+        ctrl.lease.clear()
+        with ctrl._lock:
+            ctrl._action_queue.appendleft(
+                ws_mod._QueuedStep(
+                    call=ToolCall("run_skill", {"name": "nonexistent-runtime"}),
+                    duration_s=None,
+                    label="nonexistent-runtime",
+                )
+            )
+            ctrl._queue_settle_until = 0.0
+            ctrl._advance_action_queue(now=now_box[0], posture="standing", tof_band="clear")
+        assert len(ctrl._action_queue) == 0
+        assert "Queue halted" in ctrl._last_summary
+    finally:
+        ctrl.close()
+
+
+@requires_assets
+def test_live_ui_queue_tof_early_advance(tmp_path: Path) -> None:
+    from microduck_tpu.relay.safety import SkillSpec
+    from microduck_tpu.relay.web_server import LoadedSkill
+
+    walk = _write_zero_onnx(tmp_path / "walk.onnx")
+    bow = _write_zero_onnx(tmp_path / "bow.onnx")
+    now_box = [200.0]
+
+    def _clock() -> float:
+        return now_box[0]
+
+    loaded_bow = LoadedSkill(
+        name="greeting-bow",
+        onnx_path=bow,
+        spec=SkillSpec("greeting-bow", kind="perpetual", entry_pose="standing", default_hold_s=1.0, unwind_s=0.4),
+        approved=True,
+        preview_only=False,
+        description="Greeting bow",
+        source="test",
+    )
+
+    # Place obstacle 0.25 m ahead -> immediately inside 220 mm ToF STOP zone!
+    ctrl = LiveSimController(
+        walk_onnx=walk,
+        skills=[loaded_bow],
+        backends={"local_intent": LocalIntentBackend()},
+        active_backend="local_intent",
+        assets_dir=_DEFAULT_ASSETS,
+        obstacle_x_m=0.25,
+        clock=_clock,
+        enable_mjpeg=False,
+        client_heartbeat_timeout_s=10.0,
+    )
+    ctrl.body.start()
+    try:
+        ctrl.client.connect()
+        ctrl.daemon.enable(kp=200)
+        ctrl._client_ids.add(1)
+        ctrl._last_client_hb = now_box[0]
+        ctrl._step_once()
+
+        # Submit a 5-second forward walk followed by bow; ToF STOP should early-advance
+        # well before the 5.0 s lease expires!
+        res = ctrl._execute_turn_sync(text="walk forward, then bow", trigger="text")
+        assert res["ok"] is True
+        assert res["queued_steps"] == ["greeting-bow"]
+
+        seen_bow_at: float | None = None
+        t0 = now_box[0]
+        for _ in range(90):  # 1.8 s (< 2.5 s walk lease!)
+            now_box[0] += 0.02
+            ctrl._last_client_hb = now_box[0]
+            ctrl._step_once()
+            st = ctrl.get_latest_state()
+            if st and st["policy"] == "greeting-bow":
+                seen_bow_at = now_box[0] - t0
+                break
+        assert seen_bow_at is not None, "Expected ToF STOP to early-advance queue into greeting-bow"
+        assert seen_bow_at < 1.8
+    finally:
+        ctrl.close()
+
+
+def test_promote_and_load_skill_bank_tof_forward_guard(tmp_path: Path) -> None:
+    from microduck_tpu.factory.approval import (
+        approve_candidate,
+        promote_candidate,
+        write_candidate_report,
+    )
+    from microduck_tpu.factory.proposer import marketplace_seed_specs
+    from microduck_tpu.relay.web_server import _detect_forward_skill
+
+    mkt = {s.name: s for s in marketplace_seed_specs()}
+    bank = tmp_path / "bank"
+    for name in ("running", "moonwalk"):
+        cdir = tmp_path / "cands" / name
+        cdir.mkdir(parents=True)
+        onnx_p = _write_zero_onnx(cdir / "policy.onnx")
+        man_p = cdir / "manifest.json"
+        man_p.write_text(json.dumps({"name": name, "kind": "perpetual", "unwind_s": 1.4}), encoding="utf-8")
+        spec = mkt[name]
+        rep_p = write_candidate_report(
+            cdir,
+            candidate_id=f"{name}-001",
+            spec_dict=spec.to_dict(),
+            spec_sha256=spec.sha256(),
+            onnx_path=onnx_p,
+            manifest_path=man_p,
+            safety={"passed": True, "reasons": [], "checks": {}},
+            score={"scorer": "kinematic_rubric", "score_0_100": 85.0},
+            telemetry={"survived": True},
+        )
+        approve_candidate(rep_p, reviewer="tester", watched_video=True)
+        promote_candidate(rep_p, bank)
+
+    loaded = {sk.name: sk for sk in load_skill_bank(bank)}
+    assert loaded["running"].spec.tof_forward_guard is True
+    assert loaded["moonwalk"].spec.tof_forward_guard is False
+    assert (bank / "running" / "trick_spec.json").is_file()
+
+    # Tampered trick_spec.json in skill_bank fails SHA-256 verification.
+    (bank / "running" / "trick_spec.json").write_text(
+        json.dumps(mkt["moonwalk"].to_dict()), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="trick_spec.json SHA-256 mismatch"):
+        load_skill_bank(bank)
+
+    # Preview candidate with malformed {"targets": null} does not crash; manifest flag works too.
+    prev = tmp_path / "prev"
+    p_bad = prev / "bad-targets"
+    p_bad.mkdir(parents=True)
+    _write_zero_onnx(p_bad / "policy.onnx")
+    (p_bad / "manifest.json").write_text(
+        json.dumps({"name": "bad-targets", "kind": "perpetual", "tof_forward_guard": True}),
+        encoding="utf-8",
+    )
+    (p_bad / "trick_spec.json").write_text(json.dumps({"targets": None}), encoding="utf-8")
+    assert _detect_forward_skill(p_bad) is False
+    prev_loaded = {sk.name: sk for sk in load_preview_candidates(prev)}
+    assert prev_loaded["bad-targets"].spec.tof_forward_guard is True
+
+
+def test_guarded_forward_skill_surfaces_tof_stop_telemetry(tmp_path: Path) -> None:
+    if not (_DEFAULT_ASSETS / "scene_walk.xml").is_file():
+        pytest.skip("Assets cache not present.")
+
+    from microduck_tpu.relay.safety import SkillSpec
+    from microduck_tpu.relay.web_server import LoadedSkill
+
+    walk = _write_zero_onnx(tmp_path / "walk.onnx")
+    run_onnx = _write_zero_onnx(tmp_path / "run.onnx")
+    now_box = [1000.0]
+
+    loaded_run = LoadedSkill(
+        name="running",
+        onnx_path=run_onnx,
+        spec=SkillSpec(
+            "running",
+            kind="perpetual",
+            entry_pose="standing",
+            default_hold_s=2.6,
+            unwind_s=1.0,
+            tof_forward_guard=True,
+        ),
+        approved=True,
+        preview_only=False,
+        description="Forward sprint.",
+        source="test",
+    )
+    ctrl = LiveSimController(
+        walk_onnx=walk,
+        skills=[loaded_run],
+        backends={"local_intent": LocalIntentBackend()},
+        active_backend="local_intent",
+        assets_dir=_DEFAULT_ASSETS,
+        obstacle_x_m=0.25,
+        clock=lambda: now_box[0],
+        enable_mjpeg=False,
+        client_heartbeat_timeout_s=10.0,
+    )
+    ctrl.body.start()
+    try:
+        ctrl.client.connect()
+        ctrl.daemon.enable(kp=200)
+        ctrl._client_ids.add(1)
+        ctrl._last_client_hb = now_box[0]
+        ctrl._step_once()
+
+        res = ctrl._execute_turn_sync(text="sprint", trigger="text")
+        assert res["ok"] is True
+
+        seen_tof_stop = False
+        for _ in range(15):
+            now_box[0] += 0.02
+            ctrl._last_client_hb = now_box[0]
+            ctrl._step_once()
+            st = ctrl.get_latest_state()
+            if st and st.get("tof_band") == "stop":
+                seen_tof_stop = True
+                break
+        assert seen_tof_stop, "Expected guarded forward skill at obstacle to surface tof_band='stop'"
+    finally:
+        ctrl.close()

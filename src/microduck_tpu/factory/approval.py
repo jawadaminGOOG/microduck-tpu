@@ -5,8 +5,9 @@ without:
   1. ``safety.passed is True`` (on full-mesh ``scene_allcollisions.xml``),
   2. An explicit human approval record (``reviewer`` non-empty string AND
      ``watched_video is True``),
-  3. Clean bundle copy containing ONLY ``policy.onnx``, ``manifest.json``, and
-     optional ``replay.mp4`` / ``preview.gif`` / ``approval.json`` — NEVER ``.pt``.
+  3. Clean bundle copy containing ONLY ``policy.onnx``, ``manifest.json``,
+     ``trick_spec.json``, and optional ``replay.mp4`` / ``preview.gif`` /
+     ``approval.json`` — NEVER ``.pt``.
 """
 
 from __future__ import annotations
@@ -262,7 +263,7 @@ def promote_candidate(report_path: str | Path, skill_bank_dir: str | Path) -> Pa
     if not isinstance(spec_raw, dict):
         raise ApprovalError("Refusing to promote: missing spec object.")
     name = _validate_name(spec_raw.get("name"))
-    _, spec_sha = _validate_spec_and_sha(spec_raw, report.get("spec_sha256"))
+    validated_spec, spec_sha = _validate_spec_and_sha(spec_raw, report.get("spec_sha256"))
     if approval.get("spec_sha256") != spec_sha:
         raise ApprovalError("Refusing to promote: TrickSpec SHA-256 changed after approval.")
 
@@ -310,6 +311,9 @@ def promote_candidate(report_path: str | Path, skill_bank_dir: str | Path) -> Pa
     try:
         (stage / "policy.onnx").write_bytes(onnx_bytes)
         (stage / "manifest.json").write_bytes(man_bytes)
+        (stage / "trick_spec.json").write_text(
+            json.dumps(validated_spec, indent=2) + "\n", encoding="utf-8"
+        )
         if replay_bytes is not None:
             (stage / "replay.mp4").write_bytes(replay_bytes)
         if preview_bytes is not None:

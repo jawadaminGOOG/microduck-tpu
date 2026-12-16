@@ -347,6 +347,30 @@ def test_skill_mutex_entry_pose_overlap_unwind_and_fall_or_unknown_abort():
         c_abort = sup.step(0.02, posture=bad_posture)
         assert c_abort.policy == "walk" and not sup.skills.is_busy
 
+    # Forward-moving skill with tof_forward_guard=True unwinds cleanly on ToF STOP.
+    run_spec = SkillSpec("running", kind="perpetual", default_hold_s=2.0, unwind_s=0.4, tof_forward_guard=True)
+    sup.skills.register(run_spec)
+    sup.tof_guard.update(_make_tof(900, status=TOF_STATUS_VALID))
+    assert sup.request_skill("running", posture="standing") == (True, "ok")
+    c_run = sup.step(0.02, posture="standing")
+    assert c_run.policy == "running" and c_run.skill_phase == "hold"
+    sup.tof_guard.update(_make_tof(180, status=TOF_STATUS_VALID))
+    c_tof = sup.step(0.02, posture="standing")
+    assert c_tof.policy == "running" and c_tof.skill_phase == "unwind"
+    assert "skill:running:unwind" in c_tof.reasons and any(r.startswith("tof_stop") for r in c_tof.reasons)
+    sup.skills.abort()
+
+    # Episodic (or unwind_s == 0) guarded skill aborts directly to base_policy on ToF STOP (no phantom unwind).
+    ep_spec = SkillSpec("dash-ep", kind="episodic", duration_s=1.0, unwind_s=0.0, tof_forward_guard=True)
+    sup.skills.register(ep_spec)
+    sup.tof_guard.update(_make_tof(900, status=TOF_STATUS_VALID))
+    assert sup.request_skill("dash-ep", posture="standing") == (True, "ok")
+    assert sup.step(0.02, posture="standing").policy == "dash-ep"
+    sup.tof_guard.update(_make_tof(180, status=TOF_STATUS_VALID))
+    c_ep = sup.step(0.02, posture="standing")
+    assert c_ep.policy == "walk" and c_ep.skill_phase == "idle" and not sup.skills.is_busy
+    assert "skill:dash-ep:abort" in c_ep.reasons and any(r.startswith("tof_stop") for r in c_ep.reasons)
+
 
 def test_session_wake_word_fail_closed_rec_led_timeouts_and_estop():
     clk = _FakeClock(0.0)
@@ -559,17 +583,34 @@ def test_gemini_live_backend_wav_jpeg_and_function_response(monkeypatch: pytest.
         def from_function_response(*, name: str, response: dict[str, Any]) -> dict[str, Any]:
             return {"kind": "fn_resp", "name": name, "response": response}
 
+    sent_configs: list[Any] = []
+
     class _FakeChat:
         def __init__(self) -> None:
             self.turn = 0
 
-        def send_message(self, parts: list[Any]) -> Any:
+        def send_message(self, parts: list[Any], **kw: Any) -> Any:
             sent_messages.append(list(parts))
+            sent_configs.append(kw.get("config"))
             self.turn += 1
             if self.turn == 1:
                 fc = types.SimpleNamespace(name="stop", args={})
-                return types.SimpleNamespace(text="Stopping", function_calls=[fc])
-            return types.SimpleNamespace(text="Done", function_calls=[])
+                thought_part = types.SimpleNamespace(text="internal reasoning", thought=True)
+                spoken_part = types.SimpleNamespace(text="Stopping", thought=False)
+                cand = types.SimpleNamespace(
+                    content=types.SimpleNamespace(parts=[thought_part, spoken_part])
+                )
+                return types.SimpleNamespace(text="SHOULD_NOT_USE_RAW_TEXT", candidates=[cand], function_calls=[fc])
+            if self.turn == 2:
+                # Ack turn (FunctionCallingConfigMode.NONE): return empty text, no calls.
+                return types.SimpleNamespace(text="", candidates=[], function_calls=[])
+            if self.turn == 3:
+                return types.SimpleNamespace(text="Welcome", candidates=[], function_calls=[])
+            if self.turn == 4:
+                # Emit an orphan function call that caller does NOT submit results for before next send_text.
+                fc2 = types.SimpleNamespace(name="stop", args={})
+                return types.SimpleNamespace(text="Stopping again", candidates=[], function_calls=[fc2])
+            return types.SimpleNamespace(text="Done", candidates=[], function_calls=[])
 
     class _FakeClient:
         def __init__(self, **_kw: Any) -> None:
@@ -581,6 +622,9 @@ def test_gemini_live_backend_wav_jpeg_and_function_response(monkeypatch: pytest.
     fake_types = types.SimpleNamespace(
         Part=_FakePart,
         Tool=lambda **kw: kw,
+        ToolConfig=lambda **kw: kw,
+        FunctionCallingConfig=lambda **kw: kw,
+        FunctionCallingConfigMode=types.SimpleNamespace(NONE="NONE"),
         GenerateContentConfig=lambda **kw: kw,
     )
     fake_genai = types.ModuleType("google.genai")
@@ -599,11 +643,14 @@ def test_gemini_live_backend_wav_jpeg_and_function_response(monkeypatch: pytest.
     assert sess.stream_video_jpeg(b"jpg1")
     recs = sess.stream_audio(b"\x00\x00" * 8, posture="standing", sample_rate_hz=16000)
     assert len(recs) == 1 and recs[0].accepted
+    # Thought part filtered out; only non-thought spoken text retained.
+    assert sess.last_spoken == "Stopping"
     assert sent_messages[0][0]["mime_type"] == "audio/wav"
     assert sent_messages[0][0]["data"][:4] == b"RIFF"
     assert sent_messages[0][1] == {"kind": "bytes", "data": b"jpg1", "mime_type": "image/jpeg"}
 
-    # Next turn flushes function_response in its own dedicated turn BEFORE the new user text.
+    # Next turn flushes function_response in its own dedicated turn with FunctionCallingConfigMode.NONE
+    # BEFORE sending the new user text.
     sess.handle_utterance("thanks", posture="standing")
     assert sent_messages[1] == [
         {
@@ -612,7 +659,20 @@ def test_gemini_live_backend_wav_jpeg_and_function_response(monkeypatch: pytest.
             "response": {"accepted": True, "reason": "ok"},
         }
     ]
+    assert sent_configs[1]["tool_config"]["function_calling_config"]["mode"] == "NONE"
     assert sent_messages[2] == ["thanks"]
+
+    # Orphan function_call (never passed to submit_tool_results) is auto-flushed as not_executed.
+    be.send_text("trigger orphan")
+    be.send_text("after orphan")
+    assert any(
+        isinstance(m, list)
+        and m
+        and isinstance(m[0], dict)
+        and m[0].get("kind") == "fn_resp"
+        and m[0]["response"].get("reason") == "not_executed"
+        for m in sent_messages
+    )
 
     sess.close()
     assert closed["called"] is True
@@ -927,3 +987,79 @@ def test_upstream_duck_body_server_protocol_compat_if_available():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_validate_tool_call_duration_s_and_non_finite():
+    clk = _FakeClock(0.0)
+    bow = SkillSpec("greeting-bow", kind="perpetual", entry_pose="standing")
+    sup = SafetySupervisor(skills={"greeting-bow": bow}, clock=clk)
+    sess = RelaySession(backend=ScriptedLiveBackend({}), supervisor=sup, rec_led=SimulatedRecLed(), clock=clk)
+
+    ok, reason, parsed = sess.validate_tool_call(ToolCall("set_velocity", {"vx": 0.23, "duration_s": 2.5}))
+    assert ok and reason == "ok" and parsed["duration_s"] == pytest.approx(2.5)
+
+    ok_f, reason_f, parsed_f = sess.validate_tool_call(
+        ToolCall("follow_person", {"vx": 0.22, "wz": 0.0, "duration_s": 3.0})
+    )
+    assert ok_f and reason_f == "ok" and parsed_f["duration_s"] == pytest.approx(3.0)
+
+    for bad_dur in (0.1, 9.5, True, float("nan"), float("inf"), "two"):
+        ok_b, r_b, _ = sess.validate_tool_call(ToolCall("set_velocity", {"vx": 0.2, "duration_s": bad_dur}))
+        assert not ok_b and r_b.startswith("invalid_args:")
+
+    ok_nf, r_nf, _ = sess.validate_tool_call(ToolCall("set_velocity", {"vx": float("nan")}))
+    assert not ok_nf and r_nf == "non_finite_twist"
+
+    ok_hp, r_hp, _ = sess.validate_tool_call(ToolCall("set_head_pose", {"head_pitch": float("inf")}))
+    assert not ok_hp and r_hp == "non_finite_head_pose"
+
+
+def test_local_intent_multi_clause_parsing():
+    from microduck_tpu.relay.intents import MAX_INTENT_STEPS, LocalIntentBackend
+
+    backend = LocalIntentBackend()
+    backend.open(
+        tool_declarations=build_tool_declarations(
+            ("greeting-bow", "owl-look", "curious-tilt", "side-lean", "shy-peek", "deep-bow")
+        ),
+        system_instruction="test",
+    )
+
+    t1 = backend.send_text("walk backward, turn left, then bow")
+    assert [c.name for c in t1.tool_calls] == ["set_velocity", "set_velocity", "run_skill"]
+    assert t1.tool_calls[0].args["vx"] == pytest.approx(-0.23)
+    assert t1.tool_calls[0].args["duration_s"] == pytest.approx(2.5)
+    assert t1.tool_calls[1].args["wz"] == pytest.approx(0.75)
+    assert t1.tool_calls[1].args["duration_s"] == pytest.approx(2.2)
+    assert t1.tool_calls[2].args["name"] == "greeting-bow"
+
+    t2 = backend.send_text("walk forward, then owl look, and then curious tilt")
+    assert [c.name for c in t2.tool_calls] == ["set_velocity", "run_skill", "run_skill"]
+    assert t2.tool_calls[1].args["name"] == "owl-look"
+    assert t2.tool_calls[2].args["name"] == "curious-tilt"
+
+    # Backward compatibility: leading greeting + single command stays single-step.
+    t3 = backend.send_text("hello, walk forward")
+    assert len(t3.tool_calls) == 1 and t3.tool_calls[0].name == "set_velocity"
+    assert t3.tool_calls[0].args["vx"] == pytest.approx(0.23)
+
+    # Semicolon-separated 4-step combo.
+    t4 = backend.send_text("turn right; strafe left; side lean; shy peek")
+    assert [c.name for c in t4.tool_calls] == ["set_velocity", "set_velocity", "run_skill", "run_skill"]
+    assert t4.tool_calls[0].args["wz"] == pytest.approx(-0.75)
+    assert t4.tool_calls[1].args["vy"] == pytest.approx(0.18)
+    assert t4.tool_calls[2].args["name"] == "side-lean"
+    assert t4.tool_calls[3].args["name"] == "shy-peek"
+
+    # Negation guard fails closed to stop rather than executing negated motion.
+    t5 = backend.send_text("don't walk forward, bow instead")
+    assert [c.name for c in t5.tool_calls] == ["stop"]
+
+    # Safety: explicit "stop" anywhere in utterance always wins immediately.
+    t6 = backend.send_text("walk forward, then stop")
+    assert [c.name for c in t6.tool_calls] == ["stop"]
+
+    # Step count bounded to MAX_INTENT_STEPS.
+    many = ", then ".join(["bow"] * (MAX_INTENT_STEPS + 4))
+    t7 = backend.send_text(many)
+    assert len(t7.tool_calls) == MAX_INTENT_STEPS

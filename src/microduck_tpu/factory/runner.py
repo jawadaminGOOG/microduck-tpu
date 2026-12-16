@@ -184,6 +184,7 @@ def run_parallel_sweep(
     timeout_s: float = 1800.0,
     max_wall_s: float = 0.0,
     log_every: int = 25,
+    export_every_iters: int = 0,
     seed_base: int = 100,
     assets_dir: str | None = None,
     train_script: str | Path | None = None,
@@ -221,6 +222,8 @@ def run_parallel_sweep(
         or stagger_s < 0.0
     ):
         raise ValueError(f"stagger_s must be a finite non-negative number, got {stagger_s!r}.")
+    if isinstance(export_every_iters, bool) or not isinstance(export_every_iters, int) or export_every_iters < 0:
+        raise ValueError(f"export_every_iters must be a non-negative int, got {export_every_iters!r}.")
     resolved_cores = _resolve_core_ids(num_cores, core_ids)
 
     if not specs:
@@ -311,6 +314,8 @@ def run_parallel_sweep(
         ]
         if max_wall_s > 0:
             script_args += ["--max-wall-s", str(max_wall_s)]
+        if export_every_iters > 0:
+            script_args += ["--export-every-iters", str(export_every_iters)]
         if assets_dir:
             script_args += ["--assets-dir", str(assets_dir)]
 

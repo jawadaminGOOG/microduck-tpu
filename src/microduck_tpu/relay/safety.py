@@ -33,7 +33,7 @@ SkillPhase = Literal["idle", "hold", "unwind"]
 @dataclass(frozen=True)
 class SafetyLimits:
     max_vx: float = 0.30
-    min_vx: float = -0.20
+    min_vx: float = -0.25
     max_vy: float = 0.20
     max_wz: float = 0.90
     max_lin_accel: float = 0.80  # m/s^2 slew limit
@@ -274,6 +274,7 @@ class SkillSpec:
     max_hold_s: float = 10.0
     unwind_s: float = 1.5
     duration_s: float | None = None  # used when kind == "episodic"
+    tof_forward_guard: bool = False
 
 
 @dataclass(frozen=True)
@@ -303,6 +304,10 @@ class SkillMutex:
     @property
     def is_busy(self) -> bool:
         return self._active is not None and self._phase != "idle"
+
+    @property
+    def active_spec(self) -> SkillSpec | None:
+        return self._active if self._phase != "idle" else None
 
     def start(
         self,
@@ -525,6 +530,34 @@ class SafetySupervisor:
         if active is not None:
             self._cur_twist[:] = 0.0
             self._cur_head[:] = 0.0
+            skill_tof_mm: int | None = None
+            extra_reasons: list[str] = []
+            spec = self.skills.active_spec
+            if active.phase == "hold" and spec is not None and spec.tof_forward_guard:
+                tof_scale, skill_tof_mm, tof_reason = self.tof_guard.forward_scale()
+                if tof_scale == 0.0:
+                    self.skills.request_unwind()
+                    if tof_reason:
+                        extra_reasons.append(tof_reason)
+                    if self.skills.is_busy:
+                        active = ActiveSkillState(
+                            name=active.name,
+                            phase="unwind",
+                            twist=spec.idle_twist,
+                            remaining_s=spec.unwind_s,
+                        )
+                    else:
+                        return SafeCommand(
+                            policy=self.base_policy,
+                            twist=(0.0, 0.0, 0.0),
+                            head_pose=(0.0, 0.0, 0.0, 0.0),
+                            mouth_cmd=self._req_mouth,
+                            estop=False,
+                            watchdog_tripped=False,
+                            skill_phase="idle",
+                            tof_min_mm=skill_tof_mm,
+                            reasons=(f"skill:{active.name}:abort", *extra_reasons),
+                        )
             return SafeCommand(
                 policy=active.name,
                 twist=active.twist,
@@ -533,8 +566,8 @@ class SafetySupervisor:
                 estop=False,
                 watchdog_tripped=False,
                 skill_phase=active.phase,
-                tof_min_mm=None,
-                reasons=(f"skill:{active.name}:{active.phase}",),
+                tof_min_mm=skill_tof_mm,
+                reasons=(f"skill:{active.name}:{active.phase}", *extra_reasons),
             )
 
         wd_expired = self.watchdog.is_expired()

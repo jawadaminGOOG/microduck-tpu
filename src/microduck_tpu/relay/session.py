@@ -327,7 +327,7 @@ def build_tool_declarations(
                 "Command bounded walking velocity (m/s, rad/s). Clamped and ToF-gated onboard. "
                 "The walking policy has a standstill deadband below |vx| < 0.17 m/s and |vy| < 0.16 m/s; "
                 "use vx=0.23 for normal walk forward, vx=0.18 for slow walk, vx=0.28 for fast walk, "
-                "vx=-0.20 for walk backward, vy=±0.18 for strafe left/right, and wz=±0.75 for turn left/right."
+                "vx=-0.23 for walk backward, vy=±0.18 for strafe left/right, and wz=±0.75 for turn left/right."
             ),
             "parameters": {
                 "type": "OBJECT",
@@ -336,7 +336,7 @@ def build_tool_declarations(
                         "type": "NUMBER",
                         "description": (
                             f"Forward speed in m/s ({lim.min_vx} to {lim.max_vx}). "
-                            "Use 0.23 normal, 0.18 slow, 0.28 fast, -0.20 backward (never between -0.16 and +0.16)."
+                            "Use 0.23 normal, 0.18 slow, 0.28 fast, -0.23 backward (never between -0.16 and +0.16)."
                         ),
                     },
                     "vy": {
@@ -352,6 +352,10 @@ def build_tool_declarations(
                             f"Yaw rate in rad/s ({-lim.max_wz} to {lim.max_wz}). "
                             "Use +0.75 turn left, -0.75 turn right."
                         ),
+                    },
+                    "duration_s": {
+                        "type": "NUMBER",
+                        "description": "Optional duration in seconds (0.5 to 6.0; default ~2.2). Set when chaining multi-step moves.",
                     },
                 },
                 "required": ["vx"],
@@ -373,6 +377,10 @@ def build_tool_declarations(
                     "wz": {
                         "type": "NUMBER",
                         "description": f"Yaw turn rate toward target ({-lim.max_wz} to {lim.max_wz} rad/s).",
+                    },
+                    "duration_s": {
+                        "type": "NUMBER",
+                        "description": "Optional duration in seconds (0.5 to 6.0; default ~3.0).",
                     },
                 },
                 "required": ["vx", "wz"],
@@ -429,11 +437,14 @@ DEFAULT_SYSTEM_INSTRUCTION = (
     "Whenever the user asks you to greet, bow, look around, walk, turn, lean, "
     "follow, or do a trick, ALWAYS invoke the matching declared tool "
     "(run_skill, set_velocity, follow_person, set_head_pose, or stop) in addition "
-    "to replying. Each velocity command automatically times out after a few seconds, "
-    "so if the user repeats a command like 'walk forward' or 'turn left', ALWAYS call "
-    "the tool again rather than assuming you are still moving. If a requested skill is "
-    "not installed, say so clearly and offer an installed skill instead. Never attempt "
-    "unsafe or unverified moves."
+    "to replying. For multi-step requests such as 'walk backward, turn left, then bow', "
+    "emit ALL steps in order as multiple tool calls in a single turn (include duration_s, "
+    "e.g. 2.0, on each set_velocity or follow_person call); the robot queues and executes "
+    "them sequentially with a short settle pause. Each velocity command automatically times "
+    "out after a few seconds, so if the user repeats a command like 'walk forward' or "
+    "'turn left', ALWAYS call the tool again rather than assuming you are still moving. "
+    "If a requested skill is not installed, say so clearly and offer an installed skill "
+    "instead. Never attempt unsafe or unverified moves."
 )
 
 
@@ -671,71 +682,100 @@ class RelaySession:
             raise
         return True
 
+    def note_spoken_text(self, spoken_text: str) -> None:
+        """Record spoken reply text and update the beak lip-sync speaking window."""
+        if spoken_text:
+            self._last_spoken = spoken_text
+            dur = max(0.8, min(6.0, len(spoken_text) * 0.055))
+            self._speech_until = self._clock() + dur
+
+    def submit_dispatch_records(self, records: Sequence[DispatchRecord]) -> None:
+        """Append records to the session audit log and forward tool results to the backend."""
+        rec_list = list(records)
+        self.audit_log.extend(rec_list)
+        if rec_list:
+            submit_fn = getattr(self.backend, "submit_tool_results", None)
+            if callable(submit_fn):
+                try:
+                    submit_fn(rec_list)
+                except Exception:
+                    self.close("backend_error")
+                    raise
+
     def apply_turn(self, turn: CloudTurn, *, posture: Posture) -> list[DispatchRecord]:
         """Apply a ``CloudTurn`` produced outside the 50 Hz lock through ``SafetySupervisor``."""
         return self._apply_turn(turn, posture=posture)
 
     def _apply_turn(self, turn: CloudTurn, *, posture: Posture) -> list[DispatchRecord]:
-        records: list[DispatchRecord] = []
-        if turn.spoken_text:
-            self._last_spoken = turn.spoken_text
-            dur = max(0.8, min(6.0, len(turn.spoken_text) * 0.055))
-            self._speech_until = self._clock() + dur
-
-        for call in turn.tool_calls:
-            rec = self.dispatch_tool(call, posture=posture)
-            records.append(rec)
-            self.audit_log.append(rec)
-
-        if records:
-            submit_fn = getattr(self.backend, "submit_tool_results", None)
-            if callable(submit_fn):
-                try:
-                    submit_fn(records)
-                except Exception:
-                    self.close("backend_error")
-                    raise
+        self.note_spoken_text(turn.spoken_text)
+        records = [self.dispatch_tool(call, posture=posture) for call in turn.tool_calls]
+        self.submit_dispatch_records(records)
         return records
 
-    def dispatch_tool(self, call: ToolCall, *, posture: Posture) -> DispatchRecord:
-        """Validate and route a single cloud tool call through ``SafetySupervisor``."""
+    def validate_tool_call(self, call: ToolCall) -> tuple[bool, str, dict[str, Any]]:
+        """Validate a cloud ``ToolCall`` without executing it (shared by dispatch and queueing)."""
         if not isinstance(call.args, dict):
-            return DispatchRecord(
-                tool=call.name,
-                accepted=False,
-                reason="invalid_args:args_must_be_dict",
-                args={},
-            )
+            return False, "invalid_args:args_must_be_dict", {}
         a = call.args
 
         def _num(key: str, default: float = 0.0) -> float:
             val = a.get(key, default)
+            if val is None:
+                return float(default)
             if isinstance(val, bool):
                 raise TypeError(f"{key} must be a number, not bool")
             return float(val)
 
+        def _opt_duration(lo: float = 0.5, hi: float = 6.0) -> float | None:
+            raw = a.get("duration_s")
+            if raw is None:
+                return None
+            if isinstance(raw, bool):
+                raise TypeError("duration_s must be a number, not bool")
+            val = float(raw)
+            if not math.isfinite(val) or not (lo <= val <= hi):
+                raise ValueError(f"duration_s={raw!r} outside [{lo}, {hi}]")
+            return val
+
         try:
             if call.name == "set_velocity":
-                ok, reason = self.supervisor.submit_velocity(
-                    _num("vx"),
-                    _num("vy"),
-                    _num("wz"),
-                    mode="manual",
-                )
-            elif call.name == "follow_person":
-                vx = _num("vx")
-                wz = _num("wz")
-                ok, reason = self.supervisor.submit_velocity(vx, 0.0, wz, mode="follow_person")
-                if ok and vx < 0.0:
-                    reason = "ok:reverse_blocked_in_follow_person"
-            elif call.name == "set_head_pose":
-                ok, reason = self.supervisor.submit_head_pose(
+                vx, vy, wz = _num("vx"), _num("vy"), _num("wz")
+                if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(wz)):
+                    return False, "non_finite_twist", {}
+                parsed: dict[str, Any] = {"vx": vx, "vy": vy, "wz": wz}
+                dur = _opt_duration()
+                if dur is not None:
+                    parsed["duration_s"] = dur
+                return True, "ok", parsed
+            if call.name == "follow_person":
+                vx, wz = _num("vx"), _num("wz")
+                if not (math.isfinite(vx) and math.isfinite(wz)):
+                    return False, "non_finite_twist", {}
+                parsed = {"vx": vx, "wz": wz}
+                dur = _opt_duration()
+                if dur is not None:
+                    parsed["duration_s"] = dur
+                return True, "ok", parsed
+            if call.name == "set_head_pose":
+                np_r, hp_r, hy_r, hr_r = (
                     _num("neck_pitch"),
                     _num("head_pitch"),
                     _num("head_yaw"),
                     _num("head_roll"),
                 )
-            elif call.name == "run_skill":
+                if not all(math.isfinite(v) for v in (np_r, hp_r, hy_r, hr_r)):
+                    return False, "non_finite_head_pose", {}
+                parsed = {
+                    "neck_pitch": np_r,
+                    "head_pitch": hp_r,
+                    "head_yaw": hy_r,
+                    "head_roll": hr_r,
+                }
+                return True, "ok", parsed
+            if call.name == "run_skill":
+                skill_name = str(a.get("name", ""))
+                if skill_name not in self.supervisor.skills.registered_names:
+                    return False, f"unknown_skill:{skill_name}", {}
                 raw_hold = a.get("hold_s")
                 if raw_hold is None:
                     hold = None
@@ -745,13 +785,10 @@ class RelaySession:
                     hold = float(raw_hold)
                     if not math.isfinite(hold) or not (0.5 <= hold <= 10.0):
                         raise ValueError(f"hold_s={raw_hold!r} outside [0.5, 10.0]")
-                ok, reason = self.supervisor.request_skill(
-                    str(a.get("name", "")), posture=posture, hold_s=hold
-                )
-            elif call.name == "stop":
-                self.supervisor.stop_motion()
-                ok, reason = True, "ok"
-            elif call.name == "speak":
+                return True, "ok", {"name": skill_name, "hold_s": hold}
+            if call.name == "stop":
+                return True, "ok", {}
+            if call.name == "speak":
                 text = str(a.get("text", ""))
                 raw_dur = a.get("duration_s")
                 if raw_dur is None:
@@ -762,12 +799,52 @@ class RelaySession:
                     dur = float(raw_dur)
                     if not math.isfinite(dur) or dur <= 0.0:
                         raise ValueError(f"duration_s must be finite and positive, got {raw_dur!r}")
-                self._last_spoken = text
-                self._speech_until = self._clock() + max(0.1, min(dur, 10.0))
-                ok, reason = True, "ok"
-            else:
-                # Reject unknown tools (including any hypothetical reset_estop / set_torque).
-                ok, reason = False, f"forbidden_tool:{call.name}"
+                return True, "ok", {"text": text, "duration_s": dur}
+            return False, f"forbidden_tool:{call.name}", {}
         except (TypeError, ValueError, OverflowError) as exc:
-            ok, reason = False, f"invalid_args:{exc}"
+            return False, f"invalid_args:{exc}", {}
+
+    def dispatch_tool(self, call: ToolCall, *, posture: Posture) -> DispatchRecord:
+        """Validate and route a single cloud tool call through ``SafetySupervisor``."""
+        valid, reason, parsed = self.validate_tool_call(call)
+        if not valid:
+            return DispatchRecord(
+                tool=call.name,
+                accepted=False,
+                reason=reason,
+                args=dict(call.args) if isinstance(call.args, dict) else {},
+            )
+
+        a = call.args
+        if call.name == "set_velocity":
+            ok, reason = self.supervisor.submit_velocity(
+                parsed["vx"], parsed["vy"], parsed["wz"], mode="manual"
+            )
+        elif call.name == "follow_person":
+            vx = parsed["vx"]
+            ok, reason = self.supervisor.submit_velocity(
+                vx, 0.0, parsed["wz"], mode="follow_person"
+            )
+            if ok and vx < 0.0:
+                reason = "ok:reverse_blocked_in_follow_person"
+        elif call.name == "set_head_pose":
+            ok, reason = self.supervisor.submit_head_pose(
+                parsed["neck_pitch"],
+                parsed["head_pitch"],
+                parsed["head_yaw"],
+                parsed["head_roll"],
+            )
+        elif call.name == "run_skill":
+            ok, reason = self.supervisor.request_skill(
+                parsed["name"], posture=posture, hold_s=parsed["hold_s"]
+            )
+        elif call.name == "stop":
+            self.supervisor.stop_motion()
+            ok, reason = True, "ok"
+        elif call.name == "speak":
+            self._last_spoken = parsed["text"]
+            self._speech_until = self._clock() + max(0.1, min(parsed["duration_s"], 10.0))
+            ok, reason = True, "ok"
+        else:
+            ok, reason = False, f"forbidden_tool:{call.name}"
         return DispatchRecord(tool=call.name, accepted=ok, reason=reason, args=dict(a))

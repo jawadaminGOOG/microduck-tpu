@@ -131,7 +131,7 @@ class DeclarativeTrickEnv(ProdBaseEnv):
 
         touching = contact.touching(data, self._feet)
         heights = data.site_xpos[self._foot_sites][:, 2]
-        gait, _, _, _ = contact.tally(info["gait"], touching, heights, self._ctrl_dt)
+        gait, _, _, air = contact.tally(info["gait"], touching, heights, self._ctrl_dt)
 
         t_cfg = self.trick_spec.targets
         blend = info["posture"].blend
@@ -147,6 +147,7 @@ class DeclarativeTrickEnv(ProdBaseEnv):
         foot_speed_sq = jnp.sum(jnp.square(foot_vel[:, :2]), axis=-1)
         xy_drift_sq = jnp.sum(jnp.square(data.qpos[:2] - info["origin_xy"]))
         lin_xy_sq = jnp.sum(jnp.square(data.qvel[:2]))
+        lin_vel_b = sense.root_linear_velocity(data)
         ang_vel_b = sense.root_angular_velocity(data)
         mouth_z = data.site_xpos[self._mouth_tip_site, 2]
 
@@ -163,6 +164,39 @@ class DeclarativeTrickEnv(ProdBaseEnv):
         tgt_wz = blend * t_cfg.trunk_yaw_rate_rad_s
         tgt_lf = blend * t_cfg.left_foot_lift_m
         tgt_rf = blend * t_cfg.right_foot_lift_m
+        tgt_vx = blend * t_cfg.target_vx_mps
+        # Dual-scale coarse+fine Gaussians prevent vanishing gradients from standstill
+        # on dynamic velocity and single-foot lift targets.
+        vx_err = lin_vel_b[0] - tgt_vx
+        vx_r = (
+            0.5 * jnp.exp(-jnp.square(vx_err / 0.14))
+            + 0.5 * jnp.exp(-jnp.square(vx_err / 0.35))
+        ) * jnp.exp(-jnp.square(lin_vel_b[1] / 0.16))
+        lf_err = heights[0] - tgt_lf
+        lf_r = (
+            0.5 * jnp.exp(-jnp.square(lf_err / 0.012))
+            + 0.5 * jnp.exp(-jnp.square(lf_err / 0.035))
+        ) * touching[1].astype(jnp.float32)
+        rf_err = heights[1] - tgt_rf
+        rf_r = (
+            0.5 * jnp.exp(-jnp.square(rf_err / 0.012))
+            + 0.5 * jnp.exp(-jnp.square(rf_err / 0.035))
+        ) * touching[0].astype(jnp.float32)
+
+        # Gate gait air-time reward strictly when active (blend > 0.4) and bounded in [0, 1].
+        active_twist = jnp.array([blend, 0.0, 0.0], dtype=jnp.float32)
+        raw_air = rewards.feet_air_time(air, active_twist, t_cfg.air_time_min_s, 0.35, 0.4)
+        gait_air_r = jnp.clip(raw_air / 0.25, 0.0, 1.0)
+        # Rhythmic two-foot hop: crouch-and-plant on downbeat, lift-and-unweight on upbeat.
+        upbeat = (osc > 0.20).astype(jnp.float32)
+        z_up = STAND_TRUNK_Z + blend * t_cfg.hop_height_m
+        z_dn = STAND_TRUNK_Z - blend * 0.014
+        air_both = 0.5 * (1.0 - touching[0].astype(jnp.float32)) + 0.5 * (1.0 - touching[1].astype(jnp.float32))
+        plant_both = 0.5 * (touching[0].astype(jnp.float32) + touching[1].astype(jnp.float32))
+        r_up = 0.55 * jnp.exp(-jnp.square((data.qpos[2] - z_up) / 0.018)) + 0.45 * air_both
+        r_dn = 0.65 * jnp.exp(-jnp.square((data.qpos[2] - z_dn) / 0.015)) + 0.35 * plant_both
+        stand_r = 0.65 * jnp.exp(-jnp.square((data.qpos[2] - STAND_TRUNK_Z) / 0.015)) + 0.35 * plant_both
+        hop_r = (1.0 - blend) * stand_r + blend * (upbeat * r_up + (1.0 - upbeat) * r_dn)
 
         pos_bank: dict[str, jax.Array] = {
             "leg_pose_target": jnp.exp(-leg_err_sq),
@@ -173,8 +207,8 @@ class DeclarativeTrickEnv(ProdBaseEnv):
             "trunk_yaw_rate_target": jnp.exp(-jnp.square((ang_vel_b[2] - tgt_wz) / 0.45)),
             "mouth_tip_height_target": jnp.exp(-jnp.square((mouth_z - tgt_mz) / 0.025)),
             "both_feet_planted": jnp.mean(touching.astype(jnp.float32)),
-            "left_foot_lift_target": jnp.exp(-jnp.square((heights[0] - tgt_lf) / 0.012)) * touching[1].astype(jnp.float32),
-            "right_foot_lift_target": jnp.exp(-jnp.square((heights[1] - tgt_rf) / 0.012)) * touching[0].astype(jnp.float32),
+            "left_foot_lift_target": lf_r,
+            "right_foot_lift_target": rf_r,
             "stay_in_place": jnp.exp(-xy_drift_sq / (0.07**2)) * jnp.exp(-lin_xy_sq / 0.08),
             "upright": rewards.upright(sense.tilt(data, self._sensors), 0.22),
             "mouth_tracking": mouth_tracking_reward(
@@ -187,6 +221,9 @@ class DeclarativeTrickEnv(ProdBaseEnv):
             "periodic_crouch_bounce": jnp.exp(
                 -jnp.square((data.qpos[2] - (STAND_TRUNK_Z - blend * 0.015 * (0.5 + 0.5 * osc))) / 0.010)
             ),
+            "linear_vx_target": vx_r,
+            "gait_air_time": gait_air_r,
+            "periodic_hop_height": hop_r,
         }
 
         self_hit = (

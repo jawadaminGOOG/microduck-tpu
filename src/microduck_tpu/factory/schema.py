@@ -41,6 +41,9 @@ POSITIVE_PRIMITIVES: frozenset[str] = frozenset(
         "periodic_head_nod",
         "periodic_roll_sway",
         "periodic_crouch_bounce",
+        "linear_vx_target",
+        "gait_air_time",
+        "periodic_hop_height",
     }
 )
 
@@ -114,6 +117,9 @@ _ALLOWED_TARGET_KEYS = frozenset(
         "mouth_tip_height_m",
         "left_foot_lift_m",
         "right_foot_lift_m",
+        "target_vx_mps",
+        "air_time_min_s",
+        "hop_height_m",
         "osc_freq_hz",
         "osc_amp",
         "leg_std",
@@ -168,6 +174,9 @@ class TrickTargets:
     mouth_tip_height_m: float = 0.222
     left_foot_lift_m: float = 0.0
     right_foot_lift_m: float = 0.0
+    target_vx_mps: float = 0.0
+    air_time_min_s: float = 0.08
+    hop_height_m: float = 0.025
     osc_freq_hz: float = 1.0
     osc_amp: float = 0.15
     leg_std: float = 0.18
@@ -276,6 +285,9 @@ def parse_trick_spec(raw: Mapping[str, Any]) -> TrickSpec:
         mouth_tip_height_m=_req_finite_float(t_raw.get("mouth_tip_height_m", 0.222), "mouth_tip_height_m", 0.05, 0.29),
         left_foot_lift_m=_req_finite_float(t_raw.get("left_foot_lift_m", 0.0), "left_foot_lift_m", 0.0, 0.045),
         right_foot_lift_m=_req_finite_float(t_raw.get("right_foot_lift_m", 0.0), "right_foot_lift_m", 0.0, 0.045),
+        target_vx_mps=_req_finite_float(t_raw.get("target_vx_mps", 0.0), "target_vx_mps", -0.35, 0.45),
+        air_time_min_s=_req_finite_float(t_raw.get("air_time_min_s", 0.08), "air_time_min_s", 0.04, 0.25),
+        hop_height_m=_req_finite_float(t_raw.get("hop_height_m", 0.025), "hop_height_m", 0.0, 0.045),
         osc_freq_hz=_req_finite_float(t_raw.get("osc_freq_hz", 1.0), "osc_freq_hz", 0.2, 3.0),
         osc_amp=_req_finite_float(t_raw.get("osc_amp", 0.15), "osc_amp", 0.0, 0.45),
         leg_std=_req_finite_float(t_raw.get("leg_std", 0.18), "leg_std", 0.05, 0.8),

@@ -113,6 +113,16 @@ class KinematicRubricScorer:
             sub_scores.append(math.exp(-((hold_seg.mean_right_foot_z - t.right_foot_lift_m) / 0.015) ** 2))
         if rw.get("trunk_yaw_rate_target", 0.0) > 0:
             sub_scores.append(math.exp(-((hold_seg.mean_wz - t.trunk_yaw_rate_rad_s) / 0.45) ** 2))
+        if rw.get("linear_vx_target", 0.0) > 0:
+            sub_scores.append(math.exp(-((hold_seg.mean_vx - t.target_vx_mps) / 0.16) ** 2))
+        if rw.get("periodic_hop_height", 0.0) > 0:
+            # Reward genuine vertical motion / foot lift during hop hold; fail closed on NaN.
+            if not math.isfinite(hold_seg.max_foot_z):
+                sub_scores.append(float("nan"))
+            else:
+                sub_scores.append(
+                    max(0.0, min(1.0, hold_seg.max_foot_z / max(0.012, t.hop_height_m * 0.6)))
+                )
         if rw.get("both_feet_planted", 0.0) > 0:
             sub_scores.append(hold_seg.both_feet_contact_frac)
 

@@ -28,6 +28,8 @@ skill_bank/
 *.pkl
 *.mp4
 *.gif
+!progressions/*.gif
+!progressions/**/*.gif
 *.log
 
 # Local UI design scratch artifacts

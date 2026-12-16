@@ -67,30 +67,30 @@ def built_in_seed_specs() -> list[TrickSpec]:
         {
             "name": "proud-duck",
             "prompt": "Stand tall and puff your chest out proudly, beak tilted slightly up.",
-            "description": "Tall proud posture leaning slightly back with raised beak.",
+            "description": "Tall proud posture with lifted chest and raised beak over balanced feet.",
             "unwind_s": 1.3,
             "targets": {
                 "joint_deltas": {
-                    "left_hip_pitch": 0.47,
-                    "right_hip_pitch": -0.47,
-                    "left_knee": 0.05,
-                    "right_knee": -0.05,
-                    "left_ankle": -0.30,
-                    "right_ankle": 0.30,
-                    "neck_pitch": 0.25,
-                    "head_pitch": -0.28,
+                    "left_hip_pitch": 0.20,
+                    "right_hip_pitch": -0.20,
+                    "left_knee": -0.05,
+                    "right_knee": 0.05,
+                    "left_ankle": -0.12,
+                    "right_ankle": 0.12,
+                    "neck_pitch": 0.28,
+                    "head_pitch": -0.35,
                 },
-                "trunk_pitch_rad": -0.12,
+                "trunk_pitch_rad": -0.05,
                 "trunk_roll_rad": 0.0,
-                "trunk_height_m": 0.110,
+                "trunk_height_m": 0.116,
             },
             "reward_weights": {
                 "leg_pose_target": 2.2,
-                "head_pose_target": 3.0,
+                "head_pose_target": 3.2,
                 "trunk_pitch_target": 2.0,
                 "trunk_roll_target": 1.5,
-                "both_feet_planted": 1.5,
-                "stay_in_place": 1.0,
+                "both_feet_planted": 2.0,
+                "stay_in_place": 1.2,
                 "mouth_tracking": 0.6,
             },
             "penalty_weights": dict(_BASE_PENALTIES),
@@ -275,6 +275,185 @@ def built_in_seed_specs() -> list[TrickSpec]:
                 "mouth_tracking": 0.5,
             },
             "penalty_weights": dict(_BASE_PENALTIES),
+        },
+    ]
+    return [parse_trick_spec(r) for r in raw_specs]
+
+
+def marketplace_seed_specs() -> list[TrickSpec]:
+    """Five dynamic marketplace tricks (running, happy-hop, moonwalk, squat, one-legged-bow)."""
+    dynamic_penalties = dict(_BASE_PENALTIES)
+    dynamic_penalties["action_rate_l2"] = -0.08
+    dynamic_penalties["foot_slip"] = -0.15
+
+    hop_penalties = dict(_BASE_PENALTIES)
+    hop_penalties["action_rate_l2"] = -0.08
+    hop_penalties["foot_slip"] = -0.25
+    hop_penalties["vertical_accel"] = -0.0005
+
+    moonwalk_penalties = dict(_BASE_PENALTIES)
+    moonwalk_penalties["action_rate_l2"] = -0.08
+    moonwalk_penalties["foot_slip"] = -0.12
+
+    one_leg_penalties = dict(_BASE_PENALTIES)
+    one_leg_penalties["foot_slip"] = -0.60
+
+    raw_specs: list[dict[str, Any]] = [
+        {
+            "name": "running",
+            "prompt": "Run forward with a brisk, upright athletic bipedal stride.",
+            "description": "Upright athletic running gait with level head and crisp foot clearance.",
+            "unwind_s": 1.4,
+            "tilt_limit_deg": 40.0,
+            "targets": {
+                "joint_deltas": {
+                    "neck_pitch": 0.0,
+                    "head_pitch": 0.0,
+                },
+                "trunk_pitch_rad": 0.03,
+                "trunk_roll_rad": 0.0,
+                "target_vx_mps": 0.30,
+                "air_time_min_s": 0.07,
+                "leg_std": 0.50,
+            },
+            "reward_weights": {
+                "linear_vx_target": 5.0,
+                "gait_air_time": 2.8,
+                "upright": 3.5,
+                "trunk_pitch_target": 2.2,
+                "trunk_roll_target": 1.5,
+                "head_pose_target": 2.5,
+                "mouth_tracking": 0.4,
+            },
+            "penalty_weights": dynamic_penalties,
+        },
+        {
+            "name": "happy-hop",
+            "prompt": "Do cheerful rhythmic little hops in place with a happy head bob.",
+            "description": "Joyful two-foot rhythmic bounce and hop in place with soft landings.",
+            "unwind_s": 1.4,
+            "targets": {
+                "joint_deltas": {
+                    "neck_pitch": 0.05,
+                    "head_pitch": -0.15,
+                },
+                "trunk_pitch_rad": 0.0,
+                "trunk_roll_rad": 0.0,
+                "osc_freq_hz": 1.8,
+                "osc_amp": 0.22,
+                "hop_height_m": 0.034,
+                "air_time_min_s": 0.06,
+                "leg_std": 0.45,
+            },
+            "reward_weights": {
+                "periodic_hop_height": 6.0,
+                "gait_air_time": 2.0,
+                "periodic_head_nod": 1.4,
+                "upright": 2.0,
+                "trunk_roll_target": 1.2,
+                "stay_in_place": 0.6,
+                "mouth_tracking": 0.4,
+            },
+            "penalty_weights": hop_penalties,
+        },
+        {
+            "name": "moonwalk",
+            "prompt": "Glide smoothly backward in a playful moonwalk while leaning forward.",
+            "description": "Backward gliding moonwalk gait with stylish forward tilt and side glance.",
+            "unwind_s": 1.5,
+            "targets": {
+                "joint_deltas": {
+                    "neck_pitch": -0.15,
+                    "head_pitch": 0.18,
+                    "head_yaw": 0.25,
+                    "head_roll": -0.10,
+                },
+                "trunk_pitch_rad": 0.12,
+                "trunk_roll_rad": 0.0,
+                "target_vx_mps": -0.24,
+                "air_time_min_s": 0.07,
+                "leg_std": 0.45,
+            },
+            "reward_weights": {
+                "linear_vx_target": 4.2,
+                "gait_air_time": 2.0,
+                "upright": 2.0,
+                "trunk_pitch_target": 1.5,
+                "trunk_roll_target": 1.2,
+                "head_pose_target": 2.2,
+                "leg_pose_target": 0.5,
+                "mouth_tracking": 0.5,
+            },
+            "penalty_weights": moonwalk_penalties,
+        },
+        {
+            "name": "squat",
+            "prompt": "Do deep, rhythmic athletic squats keeping both feet flat on the ground.",
+            "description": "Deep rhythmic squat-and-bounce exercise with balanced upright torso.",
+            "unwind_s": 1.5,
+            "targets": {
+                "joint_deltas": {
+                    "left_hip_pitch": 0.55,
+                    "right_hip_pitch": -0.55,
+                    "left_knee": 0.95,
+                    "right_knee": -0.95,
+                    "left_ankle": 0.35,
+                    "right_ankle": -0.35,
+                    "neck_pitch": -0.10,
+                    "head_pitch": 0.08,
+                },
+                "trunk_pitch_rad": 0.06,
+                "trunk_roll_rad": 0.0,
+                "trunk_height_m": 0.086,
+                "osc_freq_hz": 1.1,
+            },
+            "reward_weights": {
+                "trunk_height_target": 3.2,
+                "periodic_crouch_bounce": 2.2,
+                "leg_pose_target": 2.0,
+                "head_pose_target": 2.0,
+                "trunk_pitch_target": 1.5,
+                "trunk_roll_target": 1.5,
+                "both_feet_planted": 2.0,
+                "stay_in_place": 1.2,
+                "mouth_tracking": 0.5,
+            },
+            "penalty_weights": dict(_BASE_PENALTIES),
+        },
+        {
+            "name": "one-legged-bow",
+            "prompt": "Balance on your right foot, lift your left foot, and take a fancy bow.",
+            "description": "Theatrical flamingo one-legged balance bow with lifted left foot.",
+            "unwind_s": 1.6,
+            "targets": {
+                "joint_deltas": {
+                    "left_hip_roll": -0.12,
+                    "right_hip_roll": -0.18,
+                    "left_hip_pitch": -0.55,
+                    "left_knee": 0.65,
+                    "left_ankle": 0.15,
+                    "right_hip_pitch": 0.28,
+                    "right_knee": -0.16,
+                    "right_ankle": -0.22,
+                    "neck_pitch": -0.35,
+                    "head_pitch": 0.12,
+                    "head_yaw": 0.15,
+                },
+                "trunk_pitch_rad": 0.22,
+                "trunk_roll_rad": 0.12,
+                "left_foot_lift_m": 0.028,
+                "leg_std": 0.30,
+            },
+            "reward_weights": {
+                "left_foot_lift_target": 6.5,
+                "trunk_pitch_target": 2.2,
+                "trunk_roll_target": 2.0,
+                "head_pose_target": 2.2,
+                "leg_pose_target": 1.2,
+                "stay_in_place": 1.0,
+                "mouth_tracking": 0.4,
+            },
+            "penalty_weights": one_leg_penalties,
         },
     ]
     return [parse_trick_spec(r) for r in raw_specs]

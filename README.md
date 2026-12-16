@@ -23,6 +23,8 @@ The voice relay keeps cloud reasoning strictly outside the 50 Hz balance loop. A
 
 The trick factory expands the skill bank without executing arbitrary generated code. Candidate tricks follow a strict declarative JSON schema with mandatory negative safety penalties, train in parallel as eight independent single-core processes on one four-chip TPU host, pass a full-mesh all-collisions filter for servo-housing floor impacts and vertical acceleration, and stop at a mandatory human video-review gate before promotion.
 
+See the [Training Progression Gallery](progressions/README.md) for side-by-side early, mid, and final full-mesh MuJoCo progression animations across core locomotion and the expressive skill library.
+
 ## Quickstart
 
 Fetch the pinned December 2026 robot descriptions and meshes into the gitignored local cache before running production environments or CPU evaluation:

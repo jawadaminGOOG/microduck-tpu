@@ -1251,10 +1251,14 @@ function handleStateMessage(st) {
   ui.btnLedFault.classList.toggle('is-on', Boolean(st.led_fault));
   ui.btnLedFault.setAttribute('aria-checked', String(Boolean(st.led_fault)));
 
-  // Active backend & caption
+  // Active backend & caption (with live sequential queue preview when active)
   updateBackendUI(st.backend);
   if (st.last_summary) {
-    ui.lastCaption.textContent = `Last: ${st.last_summary}`;
+    const qSteps = Array.isArray(st.queue_steps) ? st.queue_steps : [];
+    const qSuffix = st.queue_remaining > 0 && qSteps.length > 0
+      ? ` · next: ${qSteps.slice(0, 3).join(' → ')}${qSteps.length > 3 ? ` (+${qSteps.length - 3})` : ''}`
+      : '';
+    ui.lastCaption.textContent = `Last: ${st.last_summary}${qSuffix}`;
   }
   if (appState.config && st.policy !== lastRenderedPolicy) {
     lastRenderedPolicy = st.policy;
@@ -1290,7 +1294,13 @@ function connectWs() {
       if (appState.audit.length > 200) appState.audit.shift();
       renderAudit();
     } else if (msg.type === 'turn_result') {
-      if (msg.summary) ui.lastCaption.textContent = `Last: ${msg.summary}`;
+      if (msg.summary) {
+        const qSteps = Array.isArray(msg.queued_steps) ? msg.queued_steps : [];
+        const qSuffix = qSteps.length > 0
+          ? ` · next: ${qSteps.slice(0, 3).join(' → ')}${qSteps.length > 3 ? ` (+${qSteps.length - 3})` : ''}`
+          : '';
+        ui.lastCaption.textContent = `Last: ${msg.summary}${qSuffix}`;
+      }
       if (msg.ok) {
         if (appState.alertKind && appState.alertKind !== 'estop') hideAlert();
         if (msg.spoken_text) speakText(msg.spoken_text);
