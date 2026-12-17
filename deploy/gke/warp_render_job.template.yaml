@@ -1,0 +1,62 @@
+# Parameterized public-safe Kubernetes Job template for isolated Spot GPU
+# MuJoCo Warp kinematic replay rendering (decoupled from TPU training via GCS).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: <JOB_NAME>
+  namespace: <NAMESPACE>
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 7200
+  template:
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      nodeSelector:
+        cloud.google.com/gke-accelerator: <GPU_TYPE>
+        cloud.google.com/gke-spot: "true"
+      tolerations:
+        - key: "nvidia.com/gpu"
+          operator: "Exists"
+          effect: "NoSchedule"
+        - key: "cloud.google.com/gke-spot"
+          value: "true"
+          operator: "Equal"
+          effect: "NoSchedule"
+      containers:
+        - name: warp-renderer
+          image: <WARP_RENDER_IMAGE>
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -euo pipefail
+              <RENDER_COMMAND>
+          resources:
+            requests:
+              nvidia.com/gpu: "1"
+              cpu: "8"
+              memory: "32Gi"
+            limits:
+              nvidia.com/gpu: "1"
+              memory: "64Gi"
+          volumeMounts:
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi

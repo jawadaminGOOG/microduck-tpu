@@ -1,0 +1,75 @@
+# Parameterized public-safe GKE JobSet template for single-host 4-chip TPU v7x (2x2x1)
+# SmolVLA fine-tuning via TorchTPU (zero CUDA). Replace <PLACEHOLDER> fields via a
+# local git-ignored overlay before applying.
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: <JOBSET_NAME>
+  namespace: <NAMESPACE>
+  labels:
+    kueue.x-k8s.io/queue-name: <LOCAL_QUEUE>
+    kueue.x-k8s.io/priority-class: <PRIORITY_CLASS>
+  annotations:
+    alpha.jobset.sigs.k8s.io/exclusive-topology: cloud.google.com/gke-nodepool
+spec:
+  replicatedJobs:
+    - name: tpu-worker
+      replicas: 1
+      template:
+        spec:
+          parallelism: 1
+          completions: 1
+          backoffLimit: 0
+          activeDeadlineSeconds: 7200
+          template:
+            metadata:
+              labels:
+                declared-duration-minutes: "<DURATION_MINUTES>"
+              annotations:
+                kueue.x-k8s.io/podset-unconstrained-topology: "true"
+            spec:
+              restartPolicy: Never
+              terminationGracePeriodSeconds: 180
+              nodeSelector:
+                cloud.google.com/gke-tpu-accelerator: tpu7x
+                cloud.google.com/gke-tpu-topology: 2x2x1
+              tolerations:
+                - key: "google.com/tpu"
+                  operator: "Exists"
+                  effect: "NoSchedule"
+                - key: "tpu-nic"
+                  value: "dual"
+                  operator: "Equal"
+                  effect: "NoSchedule"
+              containers:
+                - name: tpu-container
+                  image: <TORCHTPU_IMAGE>
+                  imagePullPolicy: IfNotPresent
+                  securityContext:
+                    privileged: true
+                  env:
+                    - name: PYTHONUNBUFFERED
+                      value: "1"
+                    - name: JAX_PLATFORMS
+                      value: "cpu"
+                    - name: TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT
+                      value: "<GCS_CACHE_ROOT>"
+                  command:
+                    - /bin/bash
+                    - -c
+                    - |
+                      set -euo pipefail
+                      <RUN_COMMAND>
+                  resources:
+                    requests:
+                      google.com/tpu: "4"
+                    limits:
+                      google.com/tpu: "4"
+                  volumeMounts:
+                    - name: dshm
+                      mountPath: /dev/shm
+              volumes:
+                - name: dshm
+                  emptyDir:
+                    medium: Memory
+                    sizeLimit: 64Gi

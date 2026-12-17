@@ -44,6 +44,7 @@ from microduck_tpu.relay.web_server import (
     load_preview_candidates,
     load_skill_bank,
 )
+from microduck_tpu.vla.http_grounder import HttpVLGrounder
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -66,14 +67,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--backend",
-        choices=["local", "gemini"],
+        choices=["local", "gemini", "gemini_vla"],
         default="local",
-        help="Initial command backend: 'local' (deterministic router, default) or 'gemini' (turn-based chat).",
+        help="Initial backend: 'local' (default), 'gemini' (chat), or 'gemini_vla' (Gemini + TPU VLA).",
     )
-    parser.add_argument("--gemini-model", default="gemini-2.5-flash", help="Gemini model id when --backend gemini.")
+    parser.add_argument("--gemini-model", default="gemini-2.5-flash", help="Gemini model id when Gemini is enabled.")
     parser.add_argument("--vertexai", action="store_true", help="Use Vertex AI ADC instead of GEMINI_API_KEY.")
     parser.add_argument("--gcp-project", default=None, help="GCP project id for --vertexai.")
     parser.add_argument("--gcp-location", default="us-central1", help="GCP region for --vertexai.")
+    parser.add_argument(
+        "--vla-url",
+        default=None,
+        help="OpenAI-compatible base URL for remote TPU VLA server (e.g. http://127.0.0.1:8000).",
+    )
+    parser.add_argument(
+        "--vla-model",
+        default="Qwen/Qwen3-VL-2B-Instruct",
+        help="Model ID sent to --vla-url /v1/chat/completions.",
+    )
+    parser.add_argument(
+        "--vla-timeout-s",
+        default=10.0,
+        type=float,
+        help="HTTP timeout in seconds per remote VLA inference call.",
+    )
+    parser.add_argument(
+        "--scenario",
+        default=None,
+        help="Optional initial VLA scenario id (e.g. color_balls, shape_studio, same_color_shapes).",
+    )
     parser.add_argument("--variant", default="groundcontact", choices=["groundcontact", "allcollisions", "walk"])
     parser.add_argument("--assets-dir", default=None, type=Path, help="Optional Microduck MJCF/STL directory.")
     parser.add_argument("--threejs-dir", default=None, type=Path, help="Optional cached Three.js ES module dir.")
@@ -93,43 +115,76 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _validate_and_build_backends(args: argparse.Namespace) -> tuple[dict[str, CloudLiveBackend], str]:
+def _validate_and_build_backends(
+    args: argparse.Namespace,
+) -> tuple[dict[str, CloudLiveBackend], str, HttpVLGrounder | None]:
     backends: dict[str, CloudLiveBackend] = {"local_intent": LocalIntentBackend()}
-    want_gemini = args.backend == "gemini"
+    want_vla = args.backend == "gemini_vla"
+    want_gemini = args.backend in ("gemini", "gemini_vla")
     has_genai = importlib.util.find_spec("google.genai") is not None if importlib.util.find_spec("google") else False
     api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    vla_url = (args.vla_url or "").strip() or None
+
+    if want_vla and not vla_url:
+        raise SystemExit(
+            "ERROR: --backend gemini_vla requires --vla-url <http://host:port> "
+            "pointing to the live TPU VLA endpoint."
+        )
+
+    if args.scenario and not vla_url:
+        raise SystemExit("ERROR: --scenario requires --vla-url to be set.")
+
+    grounder: HttpVLGrounder | None = None
+    if vla_url is not None:
+        vla_api_key = os.environ.get("VLA_API_KEY") or None
+        grounder = HttpVLGrounder(
+            vla_url,
+            model=args.vla_model,
+            timeout_s=args.vla_timeout_s,
+            api_key=vla_api_key,
+        )
+
+    def _new_gemini() -> GeminiLiveBackend:
+        return GeminiLiveBackend(
+            model=args.gemini_model,
+            vertexai=bool(args.vertexai),
+            project=args.gcp_project,
+            location=args.gcp_location,
+            api_key=None if args.vertexai else api_key,
+        )
 
     if want_gemini:
         if not has_genai:
             raise SystemExit(
-                "ERROR: --backend gemini requires 'google-genai'. "
+                f"ERROR: --backend {args.backend} requires 'google-genai'. "
                 "Install with: uv pip install 'google-genai>=1.0' (or '.[cloud]')."
             )
         if not args.vertexai and not api_key:
             raise SystemExit(
-                "ERROR: --backend gemini requires either --vertexai (with ADC) "
+                f"ERROR: --backend {args.backend} requires either --vertexai (with ADC) "
                 "or GEMINI_API_KEY / GOOGLE_API_KEY in the environment."
             )
-        backends["gemini_genai"] = GeminiLiveBackend(
-            model=args.gemini_model,
-            vertexai=bool(args.vertexai),
-            project=args.gcp_project,
-            location=args.gcp_location,
-            api_key=None if args.vertexai else api_key,
-        )
-        return backends, "gemini_genai"
+        backends["gemini_genai"] = _new_gemini()
+        if grounder is not None:
+            # Separate GeminiLiveBackend instance so Level 2 and Level 3 chat histories stay isolated.
+            backends["gemini_vla"] = _new_gemini()
+        return backends, ("gemini_vla" if want_vla else "gemini_genai"), grounder
 
-    # When starting in local mode, also register Gemini for in-UI switching only
-    # if the user explicitly passed --vertexai or set an API key and google-genai is installed.
+    # When starting in local mode, also register Gemini (and Gemini + VLA) for in-UI switching
+    # only if credentials and google-genai are explicitly available.
     if has_genai and (args.vertexai or api_key):
-        backends["gemini_genai"] = GeminiLiveBackend(
-            model=args.gemini_model,
-            vertexai=bool(args.vertexai),
-            project=args.gcp_project,
-            location=args.gcp_location,
-            api_key=None if args.vertexai else api_key,
+        backends["gemini_genai"] = _new_gemini()
+        if grounder is not None:
+            backends["gemini_vla"] = _new_gemini()
+    elif grounder is not None:
+        sc_note = f" and --scenario {args.scenario!r}" if args.scenario else ""
+        logging.getLogger(__name__).warning(
+            "Ignoring --vla-url%s because Gemini credentials (--vertexai or GEMINI_API_KEY) "
+            "and google-genai are not configured; gemini_vla requires Gemini.",
+            sc_note,
         )
-    return backends, "local_intent"
+        grounder = None
+    return backends, "local_intent", grounder
 
 
 def validate_host(host: str, *, allow_remote: bool) -> None:
@@ -171,7 +226,7 @@ def main(argv: list[str] | None = None) -> None:
                 "Run: python3 scripts/fetch_assets.py --with-threejs"
             )
 
-    backends, active_backend = _validate_and_build_backends(args)
+    backends, active_backend, vla_grounder = _validate_and_build_backends(args)
 
     skills: list[LoadedSkill] = []
     seen: set[str] = {"walk"}
@@ -221,9 +276,16 @@ def main(argv: list[str] | None = None) -> None:
         seed=args.seed,
         enable_mjpeg=not args.no_mjpeg,
         default_renderer=args.renderer,
+        vla_grounder=vla_grounder,
+        vla_model_label=args.vla_model if vla_grounder is not None else "",
+        initial_scenario=args.scenario,
     )
     app = create_app(controller, vendor_dir=vendor_dir)
-    print(f"[live-ui] Open http://localhost:{args.port}  (backend={active_backend}, skills={len(skills)})", flush=True)
+    vla_note = f", vla={args.vla_url}" if vla_grounder is not None else ""
+    print(
+        f"[live-ui] Open http://localhost:{args.port}  (backend={active_backend}, skills={len(skills)}{vla_note})",
+        flush=True,
+    )
     print(f"[live-ui] Over SSH: ssh -L {args.port}:127.0.0.1:{args.port} <remote-host>", flush=True)
     web.run_app(app, host=args.host, port=args.port, print=None)
 

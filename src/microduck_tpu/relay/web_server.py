@@ -45,7 +45,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import numpy as np
@@ -54,6 +54,7 @@ from aiohttp import WSMsgType, web
 from microduck_tpu.envs import layout as L
 from microduck_tpu.factory.schema import NAME_RE
 from microduck_tpu.relay.intents import LocalIntentBackend
+from microduck_tpu.relay.pipeline import PipelineTracker
 from microduck_tpu.relay.protocol import DuckBodyClient, ProtocolError, TofFrame
 from microduck_tpu.relay.safety import (
     MotionMode,
@@ -71,7 +72,26 @@ from microduck_tpu.relay.session import (
     SimulatedRecLed,
     ToolCall,
 )
-from microduck_tpu.relay.sim_daemon import BamDuckBodyServer, SimRobotDaemon
+from microduck_tpu.relay.sim_daemon import BamDuckBodyServer, DaemonTick, SimRobotDaemon
+from microduck_tpu.vla.chunk_buffer import ActionChunkBuffer
+from microduck_tpu.vla.contract import (
+    DEFAULT_APPROACH_HEAD_PITCH_RAD,
+    DEFAULT_MAX_TOF_M,
+    VlaActionChunk,
+    VlaState,
+    encode_state,
+    skill_slot_for_policy,
+)
+from microduck_tpu.vla.pointing import Grounder, PointingServoPolicy
+from microduck_tpu.vla.scenarios import (
+    DEFAULT_VLA_SCENARIO_ID,
+    apply_scenario_to_model,
+    get_scenario,
+    prop_pool_spec_hook,
+    resolve_prop_pool_ids,
+    scenarios_payload,
+)
+from microduck_tpu.vla.scene import PropShape, SceneSpec, configure_warp_matched_cpu_model
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +123,7 @@ OBSTACLE_MAX_X_M = 1.50
 MAX_ACTION_QUEUE_STEPS = 8
 QUEUE_SETTLE_S = 0.65
 TOF_ADVANCE_HOLD_S = 0.35
-_BLOCKING_TOOLS = frozenset({"set_velocity", "follow_person", "run_skill"})
+_BLOCKING_TOOLS = frozenset({"set_velocity", "follow_person", "run_skill", "approach_object"})
 
 
 @dataclass(frozen=True)
@@ -120,6 +140,12 @@ def _format_tool_label(call: ToolCall) -> str:
     args = call.args if isinstance(call.args, dict) else {}
     if call.name == "run_skill":
         return str(args.get("name", "skill"))
+    if call.name == "approach_object":
+        tgt = str(args.get("target", "object")).strip() or "object"
+        sk = args.get("follow_up_skill")
+        if isinstance(sk, str) and sk.strip() and sk.strip().lower() not in ("none", "null"):
+            return f"approach {tgt} + {sk.strip()}"
+        return f"approach {tgt}"
     if call.name == "follow_person":
         try:
             vx = float(args.get("vx", 0.0) or 0.0)
@@ -511,7 +537,7 @@ class VelocityLease:
         vy: float,
         wz: float,
         *,
-        mode: MotionMode = "manual",
+        mode: Literal["manual", "follow_person"] = "manual",
         duration_s: float | None = None,
         now: float,
     ) -> bool:
@@ -720,6 +746,16 @@ def _describe_backend(name: str) -> dict[str, Any]:
             "supports_video": True,
             "is_cloud_llm": True,
         }
+    if name == "gemini_vla":
+        return {
+            "id": "gemini_vla",
+            "label": "Gemini + VLA",
+            "detail": "Gemini chooses the goal and calls approach_object; a remote TPU v6e Vision-Language-Action model steers Microduck closed-loop from the head camera, then runs any follow-up skill.",
+            "supports_audio_pcm": True,
+            "supports_video": True,
+            "is_cloud_llm": True,
+            "uses_vla": True,
+        }
     return {
         "id": name,
         "label": name,
@@ -741,6 +777,8 @@ class _LazyMjpegRenderer:
         self._renderer: Any = None
         self._cam: Any = None
         self._opt: Any = None
+        self._head_renderer: Any = None
+        self._head_size: tuple[int, int] = (320, 256)
         self._cam_preset: str = "follow"
         self._state_lock = threading.Lock()
         self._closed = False
@@ -803,6 +841,60 @@ class _LazyMjpegRenderer:
         Image.fromarray(rgb).save(buf, format="JPEG", quality=80)
         return buf.getvalue()
 
+    def _render_head_cam_once(self, width: int = 320, height: int = 256) -> tuple[np.ndarray, bytes]:
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("EGL renderer is closed.")
+        import mujoco
+        from PIL import Image
+
+        if self._head_renderer is None or self._head_size != (width, height):
+            if self._head_renderer is not None:
+                try:
+                    self._head_renderer.close()
+                except Exception:
+                    pass
+                self._head_renderer = None
+            with self._body.lock:
+                self._body.model.vis.global_.offwidth = max(int(self._body.model.vis.global_.offwidth), width)
+                self._body.model.vis.global_.offheight = max(int(self._body.model.vis.global_.offheight), height)
+                self._body.model.vis.quality.offsamples = 0
+                self._head_renderer = mujoco.Renderer(self._body.model, height=height, width=width)
+                self._head_renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 0
+                self._head_renderer.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = 0
+            self._head_size = (width, height)
+            if self._opt is None:
+                self._opt = mujoco.MjvOption()
+                self._opt.geomgroup[3] = 0
+                self._opt.geomgroup[4] = 0
+                self._opt.geomgroup[5] = 0
+
+        with self._body.lock:
+            self._head_renderer.update_scene(
+                self._body.data, camera="head_camera", scene_option=self._opt
+            )
+        rgb = np.asarray(self._head_renderer.render(), dtype=np.uint8).copy()
+        buf = io.BytesIO()
+        Image.fromarray(rgb, mode="RGB").save(buf, format="JPEG", quality=82)
+        return rgb, buf.getvalue()
+
+    def render_head_cam_sync(
+        self, width: int = 320, height: int = 256, *, timeout_s: float = 5.0
+    ) -> tuple[np.ndarray, bytes]:
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("EGL renderer is closed.")
+            fut = self._executor.submit(self._render_head_cam_once, width, height)
+        return fut.result(timeout=timeout_s)
+
+    async def render_head_cam_jpeg(self, width: int = 320, height: int = 256) -> bytes:
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("EGL renderer is closed.")
+            fut = self._executor.submit(self._render_head_cam_once, width, height)
+        _, jpg = await asyncio.wrap_future(fut)
+        return jpg
+
     async def render_jpeg(self) -> bytes:
         with self._state_lock:
             if self._closed:
@@ -817,12 +909,14 @@ class _LazyMjpegRenderer:
             self._closed = True
 
             def _cleanup() -> None:
-                if self._renderer is not None:
-                    try:
-                        self._renderer.close()
-                    except Exception:
-                        logger.debug("Ignoring error closing EGL renderer.", exc_info=True)
-                    self._renderer = None
+                for attr in ("_renderer", "_head_renderer"):
+                    rnd = getattr(self, attr, None)
+                    if rnd is not None:
+                        try:
+                            rnd.close()
+                        except Exception:
+                            logger.debug("Ignoring error closing EGL renderer.", exc_info=True)
+                        setattr(self, attr, None)
 
             try:
                 cleanup_fut = self._executor.submit(_cleanup)
@@ -860,7 +954,20 @@ class LiveSimController:
         robot_label: str = "Microduck-01",
         default_renderer: str = "webgl",
         clock: Callable[[], float] = time.monotonic,
+        vla_grounder: Grounder | None = None,
+        vla_model_label: str = "",
+        vla_chunk_ttl_s: float = 0.35,
+        vla_max_cycles: int = 80,
+        initial_scenario: str | None = None,
     ) -> None:
+        if (
+            isinstance(vla_chunk_ttl_s, bool)
+            or not math.isfinite(float(vla_chunk_ttl_s))
+            or not (0.0 < float(vla_chunk_ttl_s) <= 0.35)
+        ):
+            raise ValueError(f"vla_chunk_ttl_s must be in (0, 0.35], got {vla_chunk_ttl_s!r}.")
+        if isinstance(vla_max_cycles, bool) or not isinstance(vla_max_cycles, int) or vla_max_cycles < 1:
+            raise ValueError(f"vla_max_cycles must be an int >= 1, got {vla_max_cycles!r}.")
         self._clock = clock
         self.ctrl_dt = float(ctrl_dt)
         self.stream_hz = max(1.0, min(50.0, float(stream_hz)))
@@ -870,6 +977,11 @@ class LiveSimController:
         self.limits = limits or SafetyLimits()
         self.session_config = session_config or SessionConfig()
         self._initial_obstacle_x = obstacle_x_m
+        self._mjpeg_enabled = bool(enable_mjpeg)
+        self._vla_grounder = vla_grounder
+        self._vla_model_label = str(vla_model_label or "").strip()
+        self._vla_chunk_ttl_s = float(vla_chunk_ttl_s)
+        self._vla_max_cycles = int(vla_max_cycles)
 
         self.loaded_skills: list[LoadedSkill] = list(skills or [])
         policies: dict[str, str | Path] = {"walk": Path(walk_onnx)}
@@ -894,6 +1006,13 @@ class LiveSimController:
             )
         self._active_backend_id = active_backend
 
+        need_egl = self._mjpeg_enabled or self._vla_grounder is not None
+        init_sc = None
+        if self._vla_grounder is not None:
+            init_sc_id = initial_scenario or (
+                DEFAULT_VLA_SCENARIO_ID if self._active_backend_id == "gemini_vla" else "open_stage"
+            )
+            init_sc = get_scenario(init_sc_id)
         body_kwargs: dict[str, Any] = {
             "host": "127.0.0.1",
             "port": 0,
@@ -903,12 +1022,20 @@ class LiveSimController:
             "enable_obstacle_geom": True,
             "step_on_write": True,
             "seed": seed,
-            "offscreen_size": (640, 480) if enable_mjpeg else None,
+            "offscreen_size": (640, 480) if need_egl else None,
         }
+        if self._vla_grounder is not None:
+            body_kwargs["spec_hook"] = prop_pool_spec_hook
         if obstacle_half_size is not None:
             body_kwargs["obstacle_half_size"] = obstacle_half_size
         self.body = BamDuckBodyServer(**body_kwargs)
+        self._prop_pool_ids: dict[PropShape, tuple[int, ...]] = {}
         try:
+            if self._vla_grounder is not None:
+                configure_warp_matched_cpu_model(
+                    self.body.model, SceneSpec(task="live", prompt="live", seed=0)
+                )
+                self._prop_pool_ids = resolve_prop_pool_ids(self.body.model)
             self.scene_meta, self.mesh_blobs, self.mesh_gz_blobs = build_scene_assets(self.body.model)
             self.client = DuckBodyClient(self.body.host, self.body.port, timeout_s=2.0)
             self.daemon = SimRobotDaemon(
@@ -925,15 +1052,10 @@ class LiveSimController:
             self.body.close()
             raise
         self.rec_led = SimulatedRecLed()
-        self.session = RelaySession(
-            backend=self._backends[self._active_backend_id],
-            supervisor=self.daemon.supervisor,
-            rec_led=self.rec_led,
-            config=self.session_config,
-            clock=self._clock,
-        )
+        self.session = self._make_session(self._active_backend_id)
         self.lease = VelocityLease()
-        self.mjpeg = _LazyMjpegRenderer(self.body) if enable_mjpeg else None
+        self._egl: _LazyMjpegRenderer | None = _LazyMjpegRenderer(self.body) if need_egl else None
+        self.mjpeg: _LazyMjpegRenderer | None = self._egl if self._mjpeg_enabled else None
 
         self._lock = threading.RLock()
         self._epoch = 0
@@ -960,12 +1082,81 @@ class LiveSimController:
         self._turn_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="mduck-turn"
         )
+        self._vla_executor: concurrent.futures.ThreadPoolExecutor | None = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="mduck-vla")
+            if self._vla_grounder is not None
+            else None
+        )
+        self._pipeline = PipelineTracker(self._active_backend_id)
+        self._active_pipeline_trace_id: int = self._pipeline.trace_id
+        self._active_scenario_id: str | None = None
+        self._scene_props: list[dict[str, Any]] = []
+        self._scene_props_seq: int = 0
+        self._vla_buffer = ActionChunkBuffer(
+            max_ttl_s=self._vla_chunk_ttl_s,
+            confirm_chunks=1,
+            clock=self._clock,
+        )
+        self._vla_active: bool = False
+        self._vla_run_id: int = 0
+        self._vla_cancel_event = threading.Event()
+        self._vla_overlay: dict[str, Any] = self._empty_vla_overlay()
+        self._latest_head_cam_jpeg: bytes | None = None
+        self._head_cam_seq: int = 0
+        self._head_cam_inflight: dict[tuple[int, int], asyncio.Future[bytes | None]] = {}
+        self._last_daemon_tick: DaemonTick | None = None
+        self._home_pose = np.asarray(L.HOME_POSE, dtype=np.float32)
+
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._started = False
         self._closed = False
 
+        try:
+            if self._vla_grounder is not None and init_sc is not None:
+                with self.body.lock:
+                    self._scene_props = apply_scenario_to_model(
+                        self.body.model, self.body.data, self._prop_pool_ids, init_sc.props
+                    )
+                self._active_scenario_id = init_sc.id
+                self._scene_props_seq += 1
+                self._head_cam_seq += 1
+                self._vla_overlay["head_cam_seq"] = self._head_cam_seq
+                if init_sc.hide_obstacle and (
+                    initial_scenario is not None or self._active_backend_id == "gemini_vla"
+                ):
+                    self.body.set_obstacle(None)
+        except BaseException:
+            self.close()
+            raise
+
         self._record_audit("info", "Status: holding position (session closed, REC LED off)")
+
+    @staticmethod
+    def _empty_vla_overlay() -> dict[str, Any]:
+        return {
+            "status": "idle",
+            "target": "",
+            "follow_up_skill": None,
+            "cycle": 0,
+            "bbox_1000": None,
+            "dist_m": None,
+            "bearing_deg": None,
+            "latency_ms": None,
+            "head_cam_seq": 0,
+        }
+
+    def _make_session(self, backend_id: str) -> RelaySession:
+        enable_vla = backend_id == "gemini_vla" and self._vla_grounder is not None
+        return RelaySession(
+            backend=self._backends[backend_id],
+            supervisor=self.daemon.supervisor,
+            rec_led=self.rec_led,
+            config=self.session_config,
+            clock=self._clock,
+            enable_vla=enable_vla,
+            on_approach_object=self._start_vla_approach if enable_vla else None,
+        )
 
     # ---- Lifecycle ----
 
@@ -995,6 +1186,7 @@ class LiveSimController:
             self._thread.join(timeout=5.0)
         with self._lock:
             self._epoch += 1
+            self._cancel_vla("server_shutdown")
             self.lease.clear()
             self._clear_queue()
             try:
@@ -1002,8 +1194,12 @@ class LiveSimController:
             except Exception:
                 logger.exception("Error closing RelaySession during shutdown.")
         self._turn_executor.shutdown(wait=False, cancel_futures=True)
+        if self._vla_executor is not None:
+            self._vla_executor.shutdown(wait=False, cancel_futures=True)
         if self.mjpeg is not None:
             self.mjpeg.close()
+        if self._egl is not None and self._egl is not self.mjpeg:
+            self._egl.close()
         try:
             self.daemon.disable()
         except (OSError, ProtocolError):
@@ -1029,6 +1225,7 @@ class LiveSimController:
             self._client_ids.discard(client_id)
             self._event_listeners = [(lp, q) for (lp, q) in self._event_listeners if q is not queue]
             if not self._client_ids:
+                self._cancel_vla("last browser disconnected", mark_pipeline="idle")
                 if self.lease.clear():
                     self._record_audit("safety", "Velocity lease cleared (last browser disconnected)")
                 self._clear_queue("last browser disconnected")
@@ -1101,6 +1298,12 @@ class LiveSimController:
                 "active_backend": self._active_backend_id,
                 "backends": [_describe_backend(k) for k in self._backends],
                 "gemini_configured": "gemini_genai" in self._backends,
+                "vla_configured": "gemini_vla" in self._backends and self._vla_grounder is not None,
+                "vla_model": self._vla_model_label,
+                "scenarios": scenarios_payload() if self._vla_grounder is not None else [],
+                "active_scenario": self._active_scenario_id,
+                "scene_props": list(self._scene_props),
+                "pipeline": self._pipeline.snapshot(),
                 "skills": [
                     {
                         "name": "walk",
@@ -1176,23 +1379,22 @@ class LiveSimController:
 
             # Client heartbeat guard: if no browser heartbeat for > timeout, clear lease
             # and pending action queue so the onboard 0.35 s VelocityWatchdog stops the robot.
-            if (self.lease.active or self._action_queue) and (
+            if (self.lease.active or self._action_queue or self._vla_active) and (
                 not self._client_ids
                 or (now - self._last_client_hb) > self.client_heartbeat_timeout_s
             ):
+                if self._vla_active:
+                    self._cancel_vla("browser heartbeat expired", mark_pipeline="blocked")
                 if self.lease.clear():
                     self._record_audit("safety", "Velocity lease cleared (browser heartbeat expired)")
                 self._clear_queue("browser heartbeat expired")
 
             close_reason = self.session.poll_timeouts()
             if close_reason is not None:
-                self._epoch += 1
-                self.lease.clear()
-                self._clear_queue(close_reason)
-                self._record_audit("info", f"Session closed ({close_reason}); REC LED off")
+                self._handle_session_closed(close_reason)
 
             was_lease_active = self.lease.active
-            was_busy = was_lease_active or self.daemon.supervisor.skills.is_busy
+            was_busy = was_lease_active or self._vla_active or self.daemon.supervisor.skills.is_busy
             due = self.lease.due(now)
             if due is not None:
                 if (
@@ -1214,8 +1416,31 @@ class LiveSimController:
                 # robot ramps smoothly to a two-foot standstill immediately
                 # rather than coasting until VelocityWatchdog trips.
                 self.daemon.supervisor.submit_velocity(0.0, 0.0, 0.0, mode="manual")
+                if (
+                    self._pipeline.stage_status("policy") == "running"
+                    and not self._action_queue
+                    and not self._vla_active
+                ):
+                    ps = self._pipeline.update(
+                        self._active_pipeline_trace_id, "policy", "done", detail="walk · hold"
+                    )
+                    if ps is not None:
+                        self._emit_event(ps)
+            elif (
+                self._vla_active
+                and self.session.is_open
+                and not self.daemon.supervisor.estop.engaged
+                and not self.daemon.supervisor.skills.is_busy
+                and self._last_daemon_tick is not None
+            ):
+                self._vla_buffer.apply_to_supervisor(
+                    self.daemon.supervisor,
+                    posture=self.daemon.last_posture,
+                    mode="vla_approach",
+                )
 
             tick = self.daemon.tick()
+            self._last_daemon_tick = tick
             if tick.command.estop:
                 # Let the robot go limp under gravity while torque is cut.
                 self.body.step_physics(4)
@@ -1260,7 +1485,7 @@ class LiveSimController:
                 self._prev_tof_band = "clear"
 
             # Advance sequential action queue (fail-closed on E-STOP/fall/session close).
-            is_busy = self.lease.active or self.daemon.supervisor.skills.is_busy
+            is_busy = self.lease.active or self._vla_active or self.daemon.supervisor.skills.is_busy
             if was_busy and not is_busy and self._action_queue:
                 self._queue_settle_until = max(self._queue_settle_until, now + QUEUE_SETTLE_S)
             self._advance_action_queue(now=now, posture=tick.posture, tof_band=tof_band)
@@ -1272,7 +1497,18 @@ class LiveSimController:
                 elif sk_key[1] == "unwind":
                     self._record_audit("info", f"Skill unwinding: {sk_key[0]}")
                 elif self._prev_skill_key[1] != "idle":
+                    prev_sk = self._prev_skill_key[0]
                     self._record_audit("info", f"Returned to {sk_key[0]}")
+                    if (
+                        self._pipeline.stage_status("policy") == "running"
+                        and not self._vla_active
+                        and not self._action_queue
+                    ):
+                        ps = self._pipeline.update(
+                            self._active_pipeline_trace_id, "policy", "done", detail=f"{prev_sk} · done"
+                        )
+                        if ps is not None:
+                            self._emit_event(ps)
                 self._prev_skill_key = sk_key
 
             elapsed_s = self.session.elapsed_s
@@ -1323,6 +1559,10 @@ class LiveSimController:
                 "queue_remaining": len(self._action_queue),
                 "queue_steps": [s.label for s in self._action_queue],
                 "last_summary": self._last_summary,
+                "active_scenario": self._active_scenario_id,
+                "scene_props_seq": self._scene_props_seq,
+                "vla_active": self._vla_active,
+                "vla_overlay": dict(self._vla_overlay) if self._vla_grounder is not None else None,
                 "xpos": xpos,
                 "xquat": xquat,
             }
@@ -1354,7 +1594,7 @@ class LiveSimController:
             return
         self._queue_tof_stop_since = None
 
-        if self.lease.active or self.daemon.supervisor.skills.is_busy:
+        if self.lease.active or self._vla_active or self.daemon.supervisor.skills.is_busy:
             return
         if now < self._queue_settle_until:
             return
@@ -1401,6 +1641,7 @@ class LiveSimController:
         clean = str(reason or "operator_estop").strip()[:120]
         with self._lock:
             self._epoch += 1
+            self._cancel_vla("estop", mark_pipeline="blocked")
             self.lease.clear()
             self._clear_queue("estop")
             self.daemon.supervisor.trigger_estop(clean)
@@ -1409,6 +1650,15 @@ class LiveSimController:
                 self.daemon.disable()
             except (OSError, ProtocolError):
                 logger.exception("Failed to send immediate torque-off on E-STOP.")
+            ps = self._pipeline.update_many(
+                self._active_pipeline_trace_id,
+                {
+                    "safety": ("blocked", None, "E-STOP latched"),
+                    "policy": ("blocked", None, "torque cut"),
+                },
+            )
+            if ps is not None:
+                self._emit_event(ps)
             self._last_summary = f"E-STOP latched ({clean}) — operator reset required"
             self._record_audit("block", f"E-STOP triggered ({clean}); torque cut, REC LED off")
             return {"ok": True, "estop": True, "reason": clean}
@@ -1420,6 +1670,7 @@ class LiveSimController:
         with self._lock:
             self.daemon.supervisor.estop.reset_local(operator=op)
             self._last_reset_by = op
+            self._cancel_vla("estop_reset")
             self.lease.clear()
             self._clear_queue()
             if reset_pose:
@@ -1432,6 +1683,7 @@ class LiveSimController:
 
     def stop_motion(self) -> dict[str, Any]:
         with self._lock:
+            self._cancel_vla("stop requested", mark_pipeline="idle")
             self.lease.clear()
             self._clear_queue("stop requested")
             self.daemon.supervisor.stop_motion()
@@ -1444,12 +1696,21 @@ class LiveSimController:
         """Reset robot to STAND without silently clearing a latched E-STOP."""
         with self._lock:
             self._epoch += 1
+            self._cancel_vla("reset")
             self.lease.clear()
             self._clear_queue("reset")
             self.body.reset()
             self.daemon.reset_state()
+            self._latest_head_cam_jpeg = None
+            if self._vla_grounder is not None:
+                self._head_cam_seq += 1
+                self._vla_overlay = self._empty_vla_overlay()
+                self._vla_overlay["head_cam_seq"] = self._head_cam_seq
             self._prev_tof_band = "clear"
             self._prev_skill_key = ("walk", "idle")
+            ps = self._pipeline.reset(self._active_backend_id)
+            self._active_pipeline_trace_id = self._pipeline.trace_id
+            self._emit_event(ps)
             if not self.daemon.supervisor.estop.engaged:
                 self.daemon.enable(kp=200)
                 self._last_summary = "Reset to STAND"
@@ -1462,7 +1723,10 @@ class LiveSimController:
 
     def close_session(self, reason: str = "operator_close") -> dict[str, Any]:
         with self._lock:
+            self._cancel_vla(reason, mark_pipeline="idle")
             if not self.session.is_open:
+                self.lease.clear()
+                self._clear_queue(reason)
                 return {"ok": True, "session_open": False, "already_closed": True}
             self._epoch += 1
             self.lease.clear()
@@ -1523,6 +1787,7 @@ class LiveSimController:
             self.rec_led.fail_on_enable = enabled
             if enabled and self.session.is_open:
                 self._epoch += 1
+                self._cancel_vla("rec_led_fault", mark_pipeline="blocked")
                 self.lease.clear()
                 self._clear_queue("rec_led_fault")
                 self.daemon.supervisor.stop_motion()
@@ -1537,6 +1802,11 @@ class LiveSimController:
     def set_backend(self, backend_id: str) -> dict[str, Any]:
         with self._lock:
             if backend_id not in self._backends:
+                if backend_id == "gemini_vla":
+                    raise ValueError(
+                        "Backend 'gemini_vla' is not configured. Restart with --vla-url <http://...> "
+                        "and Gemini credentials (--vertexai or GEMINI_API_KEY)."
+                    )
                 raise ValueError(
                     f"Backend {backend_id!r} is not configured on this server. "
                     "Restart with --backend gemini (and --vertexai or GEMINI_API_KEY) to enable Gemini."
@@ -1544,22 +1814,30 @@ class LiveSimController:
             if backend_id == self._active_backend_id:
                 return {"ok": True, "backend": backend_id}
             self._epoch += 1
+            self._cancel_vla("backend_switch")
             self.lease.clear()
             self._clear_queue("backend_switch")
             self.daemon.supervisor.stop_motion()
             if self.session.is_open:
                 self.session.close("backend_switch")
             self._active_backend_id = backend_id
-            self.session = RelaySession(
-                backend=self._backends[backend_id],
-                supervisor=self.daemon.supervisor,
-                rec_led=self.rec_led,
-                config=self.session_config,
-                clock=self._clock,
-            )
+            self.session = self._make_session(backend_id)
+            if (
+                backend_id == "gemini_vla"
+                and self._vla_grounder is not None
+                and self._active_scenario_id in (None, "open_stage")
+            ):
+                self.set_scenario(DEFAULT_VLA_SCENARIO_ID, reset_robot=True)
+            else:
+                if self._vla_grounder is not None:
+                    self._vla_overlay = self._empty_vla_overlay()
+                    self._vla_overlay["head_cam_seq"] = self._head_cam_seq
+                ps = self._pipeline.reset(backend_id)
+                self._active_pipeline_trace_id = self._pipeline.trace_id
+                self._emit_event(ps)
             label = _describe_backend(backend_id)["label"]
             self._record_audit("info", f"Switched backend to {label}")
-            return {"ok": True, "backend": backend_id}
+            return {"ok": True, "backend": backend_id, "active_scenario": self._active_scenario_id}
 
     def run_quick_skill(self, name: str, *, hold_s: float | None = None) -> dict[str, Any]:
         if not isinstance(name, str) or not name.strip():
@@ -1579,14 +1857,587 @@ class LiveSimController:
                 posture=self.daemon.last_posture,
             )
             if rec.accepted:
+                self._cancel_vla(f"quick skill {skill_name}")
                 self.lease.clear()
                 self._clear_queue(f"quick skill {skill_name}")
+                tid, _ = self._pipeline.start(self._active_backend_id, f"skill: {skill_name}")
+                self._active_pipeline_trace_id = tid
+                plan_st = "router" if self._active_backend_id == "local_intent" else "planner"
+                upd: dict[str, tuple[Any, float | None, str | None]] = {
+                    plan_st: ("skipped", None, "quick chip"),
+                    "safety": ("done", None, "entry pose ok"),
+                    "policy": ("running", None, skill_name),
+                }
+                if self._active_backend_id == "gemini_vla":
+                    upd["vla"] = ("skipped", None, "direct skill")
+                    upd["servo"] = ("skipped", None, "no visual target")
+                ps = self._pipeline.update_many(tid, upd)
+                if ps is not None:
+                    self._emit_event(ps)
                 self._last_summary = f"Skill: {skill_name} → running"
                 self._record_audit("ok", f"run_skill({skill_name}) accepted")
             else:
                 self._last_summary = f"Skill: {skill_name} → blocked ({rec.reason})"
                 self._record_audit("block", f"run_skill({skill_name}) rejected: {rec.reason}")
             return {"ok": rec.accepted, "reason": rec.reason, "skill": skill_name}
+
+    # ---- Scenarios & closed-loop VLA runner ----
+
+    def get_pipeline_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return self._pipeline.snapshot()
+
+    def get_scenario_snapshot(self) -> dict[str, Any] | None:
+        with self._lock:
+            if self._vla_grounder is None or self._active_scenario_id is None:
+                return None
+            return {
+                "type": "scenario",
+                "scenario_id": self._active_scenario_id,
+                "scene_props": list(self._scene_props),
+            }
+
+    def _handle_session_closed(self, reason: str, *, audit: bool = True) -> None:
+        """Tear down epoch, VLA, lease, and queue when ``self.session`` closes (caller holds ``self._lock``)."""
+        self._epoch += 1
+        self._cancel_vla(reason, mark_pipeline="idle")
+        self.lease.clear()
+        self._clear_queue(reason)
+        if audit:
+            self._record_audit("info", f"Session closed ({reason}); REC LED off")
+
+    async def get_head_cam_jpeg(self) -> bytes | None:
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self._vla_grounder is None or self._egl is None:
+                return None
+            cached = self._latest_head_cam_jpeg
+            if cached is not None:
+                return cached
+            seq = self._head_cam_seq
+            renderer = self._egl
+            key = (id(loop), seq)
+            existing = self._head_cam_inflight.get(key)
+            if existing is not None:
+                fut = existing
+                owner = False
+            else:
+                fut = loop.create_future()
+                self._head_cam_inflight[key] = fut
+                owner = True
+        if not owner:
+            return await asyncio.shield(fut)
+        jpg: bytes | None = None
+        try:
+            jpg = await asyncio.wait_for(renderer.render_head_cam_jpeg(320, 256), timeout=5.0)
+        except Exception:
+            logger.debug("On-demand head_camera render failed.", exc_info=True)
+            jpg = None
+        finally:
+            with self._lock:
+                self._head_cam_inflight.pop(key, None)
+                if jpg is not None and self._head_cam_seq == seq and self._latest_head_cam_jpeg is None:
+                    self._latest_head_cam_jpeg = jpg
+                result = self._latest_head_cam_jpeg if self._head_cam_seq == seq else jpg
+            if not fut.done():
+                fut.set_result(result)
+        return result
+
+    def set_scenario(self, scenario_id: str, *, reset_robot: bool = True) -> dict[str, Any]:
+        if self._vla_grounder is None:
+            raise ValueError("Scenarios require --vla-url to be configured on this server.")
+        if not isinstance(reset_robot, bool):
+            raise TypeError("reset_robot must be a boolean.")
+        sc = get_scenario(scenario_id)
+        with self._lock:
+            self._epoch += 1
+            self._cancel_vla("scenario_change")
+            self.lease.clear()
+            self._clear_queue("scenario_change")
+            with self.body.lock:
+                self._scene_props = apply_scenario_to_model(
+                    self.body.model, self.body.data, self._prop_pool_ids, sc.props
+                )
+            if sc.hide_obstacle:
+                self.body.set_obstacle(None)
+            if reset_robot:
+                self.body.reset()
+                self.daemon.reset_state()
+                self._prev_tof_band = "clear"
+                self._prev_skill_key = ("walk", "idle")
+                if not self.daemon.supervisor.estop.engaged:
+                    self.daemon.enable(kp=200)
+                else:
+                    self.daemon.disable()
+            self._active_scenario_id = sc.id
+            self._scene_props_seq += 1
+            self._latest_head_cam_jpeg = None
+            self._head_cam_seq += 1
+            self._vla_overlay = self._empty_vla_overlay()
+            self._vla_overlay["head_cam_seq"] = self._head_cam_seq
+            self._emit_event(
+                {"type": "scenario", "scenario_id": sc.id, "scene_props": list(self._scene_props)}
+            )
+            ps = self._pipeline.reset(self._active_backend_id)
+            self._active_pipeline_trace_id = self._pipeline.trace_id
+            self._emit_event(ps)
+            self._last_summary = f"Scene: {sc.title}"
+            self._record_audit("info", f"Loaded scenario '{sc.title}' ({len(sc.props)} props)")
+            return {
+                "ok": True,
+                "scenario_id": sc.id,
+                "title": sc.title,
+                "prop_count": len(sc.props),
+            }
+
+    def _cancel_vla(
+        self,
+        reason: str | None = None,
+        *,
+        mark_pipeline: Literal["idle", "blocked", "error"] | None = None,
+    ) -> bool:
+        """Cancel any in-flight closed-loop VLA approach (caller holds ``self._lock``)."""
+        self._vla_run_id += 1
+        self._vla_cancel_event.set()
+        self._vla_cancel_event = threading.Event()
+        self._vla_buffer.clear_active()
+        was_active = self._vla_active
+        self._vla_active = False
+        if was_active:
+            self._vla_overlay["status"] = reason or "cancelled"
+            if reason not in ("replaced", "server_shutdown"):
+                if not self.daemon.supervisor.estop.engaged:
+                    self.daemon.supervisor.submit_velocity(
+                        0.0, 0.0, 0.0, mode="manual", feed_watchdog=False
+                    )
+                    self.daemon.supervisor.watchdog.trip()
+                    self.daemon.supervisor.submit_head_pose(0.0, 0.0, 0.0, 0.0)
+            if mark_pipeline is not None:
+                ps = self._pipeline.update_many(
+                    self._active_pipeline_trace_id,
+                    {
+                        "vla": (mark_pipeline, None, (reason or "stopped")[:48]),
+                        "policy": (
+                            "blocked" if mark_pipeline == "blocked" else "idle",
+                            None,
+                            "stopped",
+                        ),
+                    },
+                )
+                if ps is not None:
+                    self._emit_event(ps)
+            if reason and reason not in ("replaced", "server_shutdown"):
+                self._record_audit("info", f"VLA approach stopped ({reason})")
+        return was_active
+
+    def _build_vla_state_vec(self) -> np.ndarray | None:
+        # Caller holds self._lock.
+        tick = self._last_daemon_tick
+        if tick is None:
+            return None
+        tof_mm = tick.command.tof_min_mm
+        tof_m = (float(tof_mm) / 1000.0) if tof_mm is not None else DEFAULT_MAX_TOF_M
+        qrel = tick.sensor.positions.astype(np.float32) - self._home_pose
+        st = VlaState(
+            gyro=tick.sensor.gyro.astype(np.float32),
+            gravity=tick.sensor.gravity.astype(np.float32),
+            joint_pos_rel=qrel,
+            prev_twist=tuple(float(x) for x in tick.command.twist),
+            prev_head_pose=tuple(float(x) for x in tick.command.head_pose),
+            prev_mouth=float(tick.command.mouth_cmd),
+            active_skill=skill_slot_for_policy(tick.command.policy),
+            tof_min_m=tof_m,
+            skill_busy=bool(self.daemon.supervisor.skills.is_busy),
+        )
+        return encode_state(st)
+
+    def _start_vla_approach(
+        self, target: str, follow_up_skill: str | None, posture: Posture
+    ) -> tuple[bool, str]:
+        """Start an asynchronous closed-loop VLA approach (caller holds ``self._lock``)."""
+        if self._vla_grounder is None or self._egl is None or self._vla_executor is None:
+            return False, "vla_not_configured"
+        if self.daemon.supervisor.estop.engaged:
+            return False, "estop"
+        if posture != "standing":
+            return False, f"bad_entry_pose:{posture}"
+        if self.daemon.supervisor.skills.is_busy:
+            return False, "skill_busy"
+
+        self._cancel_vla("replaced")
+        self.lease.clear()
+        self._vla_buffer.reset()
+        self._vla_active = True
+        run_id = self._vla_run_id
+        cancel_evt = self._vla_cancel_event
+        epoch = self._epoch
+        trace_id = self._active_pipeline_trace_id
+        stop_radius_m = (
+            get_scenario(self._active_scenario_id).default_stop_radius_m
+            if self._active_scenario_id is not None
+            else 0.30
+        )
+        self.daemon.supervisor.submit_head_pose(0.0, DEFAULT_APPROACH_HEAD_PITCH_RAD, 0.0, 0.0)
+        self._vla_overlay = {
+            "status": "starting",
+            "target": target,
+            "follow_up_skill": follow_up_skill,
+            "cycle": 0,
+            "bbox_1000": None,
+            "dist_m": None,
+            "bearing_deg": None,
+            "latency_ms": None,
+            "head_cam_seq": self._head_cam_seq,
+        }
+        try:
+            self._vla_executor.submit(
+                self._vla_worker_loop,
+                run_id,
+                epoch,
+                trace_id,
+                cancel_evt,
+                target,
+                follow_up_skill,
+                stop_radius_m,
+            )
+        except RuntimeError as exc:
+            self._vla_active = False
+            self._vla_overlay["status"] = "error"
+            return False, f"vla_executor_closed:{exc}"
+        return True, f"vla_started:{target}"
+
+    def _vla_still_valid(self, run_id: int, epoch: int, cancel_evt: threading.Event) -> bool:
+        # Caller holds self._lock.
+        return (
+            not cancel_evt.is_set()
+            and not self._closed
+            and self._vla_active
+            and run_id == self._vla_run_id
+            and epoch == self._epoch
+            and self.session.is_open
+            and not self.daemon.supervisor.estop.engaged
+        )
+
+    def _vla_worker_loop(
+        self,
+        run_id: int,
+        epoch: int,
+        trace_id: int,
+        cancel_evt: threading.Event,
+        target: str,
+        follow_up_skill: str | None,
+        stop_radius_m: float,
+    ) -> None:
+        # Brief settle so head pitches down before grabbing the first head_camera frame.
+        if cancel_evt.wait(0.22):
+            return
+        grounder = self._vla_grounder
+        renderer = self._egl
+        if grounder is None or renderer is None:
+            return
+        policy = PointingServoPolicy(
+            grounder,
+            stop_radius_m=stop_radius_m,
+            close_confirm_hits=2,
+        )
+        missed_streak = 0
+
+        for cycle in range(1, self._vla_max_cycles + 1):
+            with self._lock:
+                if not self._vla_still_valid(run_id, epoch, cancel_evt):
+                    return
+                posture = self.daemon.last_posture
+                if posture != "standing":
+                    self._vla_active = False
+                    self._vla_buffer.clear_active()
+                    self._clear_queue(f"posture={posture}")
+                    self._vla_overlay["status"] = f"posture:{posture}"
+                    self.daemon.supervisor.submit_head_pose(0.0, 0.0, 0.0, 0.0)
+                    ps = self._pipeline.update_many(
+                        trace_id,
+                        {
+                            "vla": ("blocked", None, f"posture: {posture}"),
+                            "safety": ("blocked", None, f"posture: {posture}"),
+                            "policy": ("blocked", None, "halted"),
+                        },
+                    )
+                    if ps is not None:
+                        self._emit_event(ps)
+                    self._record_audit("block", f"VLA halted (posture={posture})")
+                    return
+                state_vec = self._build_vla_state_vec()
+                ps = self._pipeline.update(
+                    trace_id, "vla", "running", detail=f"c{cycle} · querying TPU"
+                )
+                if ps is not None:
+                    self._emit_event(ps)
+
+            if state_vec is None:
+                if cancel_evt.wait(0.05):
+                    return
+                continue
+
+            try:
+                rgb, jpeg = renderer.render_head_cam_sync(320, 256, timeout_s=5.0)
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    if not self._vla_still_valid(run_id, epoch, cancel_evt):
+                        return
+                    self._vla_active = False
+                    self._vla_buffer.clear_active()
+                    self._clear_queue("vla render failed")
+                    self._vla_overlay["status"] = "render_error"
+                    self.daemon.supervisor.submit_velocity(0.0, 0.0, 0.0, mode="vla_approach")
+                    self.daemon.supervisor.submit_head_pose(0.0, 0.0, 0.0, 0.0)
+                    ps = self._pipeline.update_many(
+                        trace_id,
+                        {
+                            "vla": ("error", None, "camera render failed"),
+                            "policy": ("idle", None, "walk · hold"),
+                        },
+                    )
+                    if ps is not None:
+                        self._emit_event(ps)
+                    self._record_audit("block", f"VLA camera render failed: {exc}")
+                return
+
+            with self._lock:
+                if not self._vla_still_valid(run_id, epoch, cancel_evt):
+                    return
+                self._latest_head_cam_jpeg = jpeg
+                self._head_cam_seq += 1
+                cam_seq = self._head_cam_seq
+
+            t0 = time.monotonic()
+            try:
+                chunk = policy.step_target(rgb, state_vec, target=target)
+            except Exception as exc:  # noqa: BLE001
+                err_ms = (time.monotonic() - t0) * 1000.0
+                with self._lock:
+                    if not self._vla_still_valid(run_id, epoch, cancel_evt):
+                        return
+                    self._vla_active = False
+                    self._vla_buffer.clear_active()
+                    self._clear_queue("vla endpoint error")
+                    self._vla_overlay["status"] = "error"
+                    self._vla_overlay["head_cam_seq"] = cam_seq
+                    self.daemon.supervisor.submit_velocity(0.0, 0.0, 0.0, mode="vla_approach")
+                    self.daemon.supervisor.submit_head_pose(0.0, 0.0, 0.0, 0.0)
+                    short_err = str(exc).splitlines()[0][:52]
+                    ps = self._pipeline.update_many(
+                        trace_id,
+                        {
+                            "vla": ("error", err_ms, short_err),
+                            "policy": ("idle", None, "walk · hold"),
+                        },
+                    )
+                    if ps is not None:
+                        self._emit_event(ps)
+                    self._last_summary = f"VLA error: {short_err}"
+                    self._record_audit("block", f"VLA endpoint error: {exc}")
+                return
+            call_ms = (time.monotonic() - t0) * 1000.0
+            raw_lat = getattr(grounder, "last_latency_ms", None)
+            vlm_ms = float(raw_lat) if isinstance(raw_lat, (int, float)) else call_ms
+
+            det = policy.last_detection
+            dist = policy.last_dist_m
+            bearing = policy.last_bearing_rad
+            vx, _, wz = policy.last_twist
+            arrived = policy.is_arrived
+
+            with self._lock:
+                if not self._vla_still_valid(run_id, epoch, cancel_evt):
+                    return
+                if not self.session.refresh_activity():
+                    reason = self.session.close_reason or "session_timeout"
+                    self._handle_session_closed(reason)
+                    return
+
+                self._vla_overlay = {
+                    "status": "arrived" if arrived else ("tracking" if det is not None else "searching"),
+                    "target": target,
+                    "follow_up_skill": follow_up_skill,
+                    "cycle": cycle,
+                    "bbox_1000": [round(float(x), 1) for x in det.bbox_1000] if (det and det.bbox_1000) else None,
+                    "u_norm": round(float(det.u_norm), 4) if det is not None else None,
+                    "v_bot_norm": round(float(det.v_bot_norm), 4) if det is not None else None,
+                    "dist_m": round(float(dist), 3) if dist is not None else None,
+                    "bearing_deg": round(math.degrees(float(bearing)), 1) if bearing is not None else None,
+                    "latency_ms": round(vlm_ms, 1),
+                    "head_cam_seq": cam_seq,
+                }
+
+                if arrived:
+                    self._vla_buffer.clear_active()
+                    self.daemon.supervisor.submit_velocity(
+                        0.0, 0.0, 0.0, mode="vla_approach", feed_watchdog=True
+                    )
+                    self.daemon.supervisor.submit_head_pose(0.0, 0.0, 0.0, 0.0)
+                    self._vla_active = False
+                    dist_txt = f"{dist:.2f} m · arrived" if dist is not None else "at target"
+                    if follow_up_skill:
+                        ok, sk_reason = self.daemon.supervisor.request_skill(
+                            follow_up_skill, posture=self.daemon.last_posture
+                        )
+                        self.session.audit_log.append(
+                            DispatchRecord(
+                                "run_skill",
+                                ok,
+                                sk_reason,
+                                {"name": follow_up_skill, "source": "vla_arrival"},
+                            )
+                        )
+                        if ok:
+                            ps = self._pipeline.update_many(
+                                trace_id,
+                                {
+                                    "vla": ("done", vlm_ms, f"c{cycle} · arrived"),
+                                    "servo": ("done", None, dist_txt),
+                                    "safety": ("done", None, f"approved {follow_up_skill}"),
+                                    "policy": ("running", None, follow_up_skill),
+                                },
+                                note=f"Arrived at {target} in {cycle} cycles",
+                            )
+                            self._last_summary = f"Arrived at {target} → {follow_up_skill}"
+                            self._record_audit(
+                                "ok", f"VLA arrived at '{target}' (c{cycle}) → {follow_up_skill}"
+                            )
+                        else:
+                            ps = self._pipeline.update_many(
+                                trace_id,
+                                {
+                                    "vla": ("done", vlm_ms, f"c{cycle} · arrived"),
+                                    "servo": ("done", None, dist_txt),
+                                    "safety": ("blocked", None, f"blocked: {sk_reason[:32]}"),
+                                    "policy": ("done", None, "walk · hold"),
+                                },
+                            )
+                            self._last_summary = f"Arrived at {target} ({follow_up_skill} blocked)"
+                            self._record_audit(
+                                "block",
+                                f"VLA arrived at '{target}', skill {follow_up_skill} rejected: {sk_reason}",
+                            )
+                    else:
+                        ps = self._pipeline.update_many(
+                            trace_id,
+                            {
+                                "vla": ("done", vlm_ms, f"c{cycle} · arrived"),
+                                "servo": ("done", None, dist_txt),
+                                "safety": ("done", None, "hold · zero twist"),
+                                "policy": ("done", None, "walk · hold"),
+                            },
+                            note=f"Arrived at {target} in {cycle} cycles",
+                        )
+                        self._last_summary = f"Arrived at {target}"
+                        self._record_audit("ok", f"VLA arrived at '{target}' (c{cycle})")
+                    if ps is not None:
+                        self._emit_event(ps)
+                    return
+
+                if det is None:
+                    missed_streak += 1
+                else:
+                    missed_streak = 0
+
+                try:
+                    self._vla_buffer.push(
+                        VlaActionChunk(
+                            seq=cycle,
+                            fps=10.0,
+                            ttl_s=self._vla_chunk_ttl_s,
+                            actions=chunk,
+                        )
+                    )
+                except ValueError as exc:
+                    logger.warning("Failed to push VLA chunk: %s", exc)
+
+                tof_band = self._prev_tof_band
+                if det is None:
+                    vla_detail = f"c{cycle} · not in view"
+                    servo_status: Literal["idle", "done"] = "idle"
+                    servo_detail = "no target lock"
+                elif dist is None:
+                    vla_detail = f"c{cycle} · {vlm_ms:.0f} ms"
+                    servo_status = "idle"
+                    servo_detail = "above horizon"
+                else:
+                    vla_detail = f"c{cycle} · {vlm_ms:.0f} ms"
+                    servo_status = "done"
+                    servo_detail = f"{dist:.2f} m · {math.degrees(bearing or 0.0):+.0f}°"
+
+                safety_status: Literal["done", "blocked"] = "blocked" if tof_band == "stop" else "done"
+                safety_detail = (
+                    "ToF STOP"
+                    if tof_band == "stop"
+                    else f"vx {vx:.2f} · ωz {wz:+.2f}"
+                )
+                if policy.close_streak > 0:
+                    pol_detail = f"confirming ({policy.close_streak}/{policy.close_confirm_hits})"
+                elif vx > 0.0:
+                    pol_detail = f"walk · {vx:.2f} m/s"
+                elif abs(wz) > 0.05:
+                    pol_detail = "walk · turning"
+                else:
+                    pol_detail = "walk · hold"
+
+                if missed_streak >= 8:
+                    self._vla_active = False
+                    self._vla_buffer.clear_active()
+                    self._clear_queue("vla target lost")
+                    self._vla_overlay["status"] = "lost"
+                    self.daemon.supervisor.submit_velocity(0.0, 0.0, 0.0, mode="vla_approach")
+                    self.daemon.supervisor.submit_head_pose(0.0, 0.0, 0.0, 0.0)
+                    ps = self._pipeline.update_many(
+                        trace_id,
+                        {
+                            "vla": ("error", vlm_ms, "not in camera view"),
+                            "servo": ("idle", None, "no target lock"),
+                            "policy": ("idle", None, "walk · hold"),
+                        },
+                    )
+                    if ps is not None:
+                        self._emit_event(ps)
+                    self._last_summary = f"VLA could not see '{target}' — try Reset"
+                    self._record_audit("warn", f"VLA lost target '{target}' after {missed_streak} misses")
+                    return
+
+                ps = self._pipeline.update_many(
+                    trace_id,
+                    {
+                        "vla": ("running", vlm_ms, vla_detail),
+                        "servo": (servo_status, None, servo_detail),
+                        "safety": (safety_status, None, safety_detail),
+                        "policy": ("running", None, pol_detail),
+                    },
+                )
+                if ps is not None:
+                    self._emit_event(ps)
+
+            rem = 0.08 - (call_ms / 1000.0)
+            if rem > 0.0 and cancel_evt.wait(rem):
+                return
+
+        with self._lock:
+            if not self._vla_still_valid(run_id, epoch, cancel_evt):
+                return
+            self._vla_active = False
+            self._vla_buffer.clear_active()
+            self._clear_queue("vla timeout")
+            self._vla_overlay["status"] = "timeout"
+            self.daemon.supervisor.submit_velocity(0.0, 0.0, 0.0, mode="vla_approach")
+            self.daemon.supervisor.submit_head_pose(0.0, 0.0, 0.0, 0.0)
+            ps = self._pipeline.update_many(
+                trace_id,
+                {
+                    "vla": ("error", None, f"timeout ({self._vla_max_cycles} cycles)"),
+                    "policy": ("idle", None, "walk · hold"),
+                },
+            )
+            if ps is not None:
+                self._emit_event(ps)
+            self._last_summary = f"VLA timed out approaching '{target}'"
+            self._record_audit("warn", f"VLA timed out after {self._vla_max_cycles} cycles")
 
     # ---- Non-blocking voice/text turns ----
 
@@ -1632,6 +2483,7 @@ class LiveSimController:
 
         # Any turn containing a non-speak action (or ending the session) replaces any pending queue.
         if turn.end_session or any(c.name != "speak" for c in turn.tool_calls):
+            self._cancel_vla("replaced")
             self._clear_queue("replaced by new command")
 
         records: list[DispatchRecord] = []
@@ -1654,7 +2506,7 @@ class LiveSimController:
                 not has_blocking
                 and not turn.end_session
                 and self.daemon.supervisor.skills.is_busy
-                and call.name in ("set_velocity", "follow_person")
+                and call.name in ("set_velocity", "follow_person", "approach_object")
             )
             if queue_behind_skill:
                 has_blocking = True
@@ -1705,7 +2557,7 @@ class LiveSimController:
             self._update_lease_from_records([rec], duration_hint_s=step_dur, now=now)
             if call.name == "stop":
                 halt_reason = "halted_by_stop"
-            elif call.name == "run_skill" or (
+            elif call.name in ("run_skill", "approach_object") or (
                 call.name in ("set_velocity", "follow_person") and self.lease.active
             ):
                 has_blocking = True
@@ -1733,16 +2585,10 @@ class LiveSimController:
             # without passing through the wake-word and fail-closed REC LED gates.
             timeout_reason = self.session.poll_timeouts()
             if timeout_reason is not None:
-                self._epoch += 1
-                self.lease.clear()
-                self._clear_queue(timeout_reason)
-                self._record_audit("info", f"Session closed ({timeout_reason}); REC LED off")
+                self._handle_session_closed(timeout_reason)
 
             if self.session.is_open and not self.session.refresh_activity():
-                self._epoch += 1
-                self.lease.clear()
-                self._clear_queue(self.session.close_reason or "session_timeout")
-                self._record_audit("info", f"Session closed ({self.session.close_reason}); REC LED off")
+                self._handle_session_closed(self.session.close_reason or "session_timeout")
 
             # Gate session open through RelaySession (fail-closed REC LED).
             if not self.session.is_open:
@@ -1794,9 +2640,7 @@ class LiveSimController:
                 except Exception as exc:  # noqa: BLE001
                     self._record_audit("warn", f"Snapshot dropped: {exc}")
                 if not self.session.is_open:
-                    self._epoch += 1
-                    self.lease.clear()
-                    self._clear_queue("snapshot_session_closed")
+                    self._handle_session_closed("snapshot_session_closed", audit=False)
                     self._last_summary = f"Session closed during snapshot ({self.session.close_reason})"
                     self._record_audit("block", f"Session closed during snapshot ({self.session.close_reason})")
                     return {
@@ -1810,11 +2654,25 @@ class LiveSimController:
             backend = self.session.backend
             backend_id = self._active_backend_id
             self._turn_busy = True
+            plan_stage = "router" if backend_id == "local_intent" else "planner"
+            trace_id, _ = self._pipeline.start(
+                backend_id, text if text is not None else "voice clip"
+            )
+            self._active_pipeline_trace_id = trace_id
+            ps = self._pipeline.update(
+                trace_id,
+                plan_stage,
+                "running",
+                detail="matching phrase..." if plan_stage == "router" else "calling Gemini...",
+            )
+            if ps is not None:
+                self._emit_event(ps)
 
         # Run the potentially slow backend call OUTSIDE self._lock so 50 Hz
         # physics, ToF braking, and E-STOP never block on the network.
         turn: CloudTurn | None = None
         call_err: Exception | None = None
+        t_plan = time.monotonic()
         try:
             if text is not None:
                 turn = backend.send_text(text)
@@ -1824,6 +2682,7 @@ class LiveSimController:
                 raise ValueError("Either text or pcm16 must be provided.")
         except Exception as exc:  # noqa: BLE001
             call_err = exc
+        plan_ms = (time.monotonic() - t_plan) * 1000.0
 
         with self._lock:
             self._turn_busy = False
@@ -1838,9 +2697,15 @@ class LiveSimController:
                 }
             if call_err is not None:
                 self._epoch += 1
+                self._cancel_vla("backend_error")
                 self.lease.clear()
                 self._clear_queue("backend_error")
                 self.session.close("backend_error")
+                ps = self._pipeline.update(
+                    trace_id, plan_stage, "error", elapsed_ms=plan_ms, detail=str(call_err)[:52]
+                )
+                if ps is not None:
+                    self._emit_event(ps)
                 self._last_summary = f"Backend error: {call_err}"
                 self._record_audit("block", f"Backend error ({backend_id}): {call_err}")
                 return {
@@ -1850,6 +2715,15 @@ class LiveSimController:
                     "reason": str(call_err),
                 }
             if turn is None:
+                empty_upd: dict[str, tuple[Any, float | None, str | None]] = {
+                    plan_stage: ("done", plan_ms, "no reply"),
+                }
+                if backend_id == "gemini_vla":
+                    empty_upd["vla"] = ("skipped", None, "no command")
+                    empty_upd["servo"] = ("skipped", None, "no command")
+                ps = self._pipeline.update_many(trace_id, empty_upd)
+                if ps is not None:
+                    self._emit_event(ps)
                 empty_res = {
                     "type": "turn_result",
                     "ok": True,
@@ -1872,6 +2746,7 @@ class LiveSimController:
                 )
             except Exception as exc:  # noqa: BLE001
                 self._epoch += 1
+                self._cancel_vla("backend_error")
                 self.lease.clear()
                 self._clear_queue("backend_error")
                 self._last_summary = f"Backend error: {exc}"
@@ -1897,6 +2772,7 @@ class LiveSimController:
 
             if turn.end_session:
                 self._epoch += 1
+                self._cancel_vla("backend_end_session")
                 self.lease.clear()
                 self._clear_queue("backend_end_session")
                 self.session.close("backend_end_session")
@@ -1916,11 +2792,64 @@ class LiveSimController:
                     outcome = f"set_velocity(vx={r0.args.get('vx', 0)}, wz={r0.args.get('wz', 0)})"
                 elif r0.tool == "follow_person":
                     outcome = f"follow_person(vx={r0.args.get('vx', 0)})"
+                elif r0.tool == "approach_object":
+                    outcome = _format_tool_label(ToolCall(r0.tool, r0.args))
                 else:
                     outcome = r0.tool
             else:
                 outcome = turn.spoken_text[:48] if turn.spoken_text else "no action"
             self._last_summary = f'"{inp_label}" → {outcome}'
+
+            # Emit real pipeline transition after backend reply + supervisor dispatch.
+            non_speak = [r for r in records if r.tool != "speak"]
+            plan_detail = (
+                ", ".join(_format_tool_label(ToolCall(r.tool, r.args)) for r in non_speak)[:52]
+                if non_speak
+                else "spoken reply"
+            )
+            used_vla = (not turn.end_session) and any(
+                r.tool == "approach_object" and r.accepted and not r.reason.startswith("queued:")
+                for r in records
+            )
+            all_rejected_now = bool(records) and all(not r.accepted for r in records)
+            p_updates: dict[str, tuple[Any, float | None, str | None]] = {
+                plan_stage: ("done", plan_ms, plan_detail),
+            }
+            has_queued_vla = (not turn.end_session) and any(
+                r.tool == "approach_object" and r.accepted and r.reason.startswith("queued:")
+                for r in records
+            )
+            if backend_id == "gemini_vla":
+                if used_vla:
+                    p_updates["vla"] = ("running", None, "starting loop...")
+                    p_updates["servo"] = ("idle", None, "waiting")
+                    p_updates["safety"] = ("idle", None, "armed")
+                    p_updates["policy"] = ("idle", None, "standby")
+                elif has_queued_vla:
+                    p_updates["vla"] = ("idle", None, "queued")
+                    p_updates["servo"] = ("idle", None, "queued")
+                else:
+                    p_updates["vla"] = ("skipped", None, "direct tool call")
+                    p_updates["servo"] = ("skipped", None, "no visual target")
+            if not used_vla:
+                if all_rejected_now:
+                    p_updates["safety"] = ("blocked", None, records[0].reason[:44])
+                    p_updates["policy"] = ("idle", None, "not started")
+                elif non_speak:
+                    has_rev_blk = any("reverse_blocked" in r.reason for r in non_speak)
+                    p_updates["safety"] = (
+                        "blocked" if has_rev_blk else "done",
+                        None,
+                        "vx < 0 blocked" if has_rev_blk else "bounds & ToF ok",
+                    )
+                    moving = self.lease.active or self.daemon.supervisor.skills.is_busy
+                    p_updates["policy"] = ("running" if moving else "done", None, outcome[:40])
+                else:
+                    p_updates["safety"] = ("done", None, "beak lip-sync")
+                    p_updates["policy"] = ("done", None, "speak")
+            ps = self._pipeline.update_many(trace_id, p_updates)
+            if ps is not None:
+                self._emit_event(ps)
 
             all_rejected = bool(records) and all(not r.accepted for r in records)
             base_spoken = turn.spoken_text
@@ -2214,6 +3143,19 @@ def create_app(
             active_mjpeg_streams -= 1
         return resp
 
+    async def handle_head_cam(request: web.Request) -> web.Response:
+        if controller._vla_grounder is None:
+            raise web.HTTPNotFound(text="Head camera endpoint requires VLA mode.")
+        if not _is_same_origin(request):
+            raise web.HTTPForbidden(text="Cross-origin head camera request rejected.")
+        jpg = await controller.get_head_cam_jpeg()
+        if jpg is None:
+            raise web.HTTPServiceUnavailable(text="Head camera frame unavailable.")
+        return web.Response(
+            body=jpg,
+            headers={"Content-Type": "image/jpeg", "Cache-Control": "no-store"},
+        )
+
     async def _handle_ws_op(
         ws: web.WebSocketResponse,
         msg: dict[str, Any],
@@ -2342,6 +3284,12 @@ def create_app(
         elif op == "set_backend":
             res = controller.set_backend(str(msg.get("backend", "")))
             await ws.send_json({"type": "ack", "op": op, **res})
+        elif op == "set_scenario":
+            raw_reset = msg.get("reset_robot", True)
+            if not isinstance(raw_reset, bool):
+                raise TypeError("reset_robot must be a boolean.")
+            res = controller.set_scenario(str(msg.get("scenario_id", "")), reset_robot=raw_reset)
+            await ws.send_json({"type": "ack", "op": op, **res})
         else:
             await ws.send_json({"type": "error", "code": "unknown_op", "message": f"Unknown op: {op!r}"})
 
@@ -2355,6 +3303,10 @@ def create_app(
         ev_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
         cid = id(ws)
         controller.register_client(cid, loop, ev_queue)
+        await ws.send_str(json.dumps(controller.get_pipeline_snapshot(), separators=(",", ":")))
+        sc_snap = controller.get_scenario_snapshot()
+        if sc_snap is not None:
+            await ws.send_str(json.dumps(sc_snap, separators=(",", ":")))
 
         async def _pump_state() -> None:
             interval = 1.0 / controller.stream_hz
@@ -2428,6 +3380,7 @@ def create_app(
     app.router.add_get("/api/mesh/{id}.bin", handle_mesh)
     app.router.add_get("/api/health", handle_health)
     app.router.add_get("/api/frame.mjpg", handle_mjpeg)
+    app.router.add_get("/api/head_cam.jpg", handle_head_cam)
     app.router.add_get("/ws", handle_ws)
 
     async def _on_startup(_app: web.Application) -> None:

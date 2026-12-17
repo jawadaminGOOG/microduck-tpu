@@ -1,6 +1,12 @@
-# GKE TPU Deployment Template
+# GKE TPU Deployment Templates
 
-`jobset.template.yaml` is intentionally parameterized so no cluster names, namespaces, or GCS bucket paths are tracked in git.
+All templates under `deploy/gke/` are intentionally parameterized so no cluster names, namespaces, or GCS bucket paths are tracked in git:
+
+- `jobset.template.yaml` — System-1 RL training (`MJX` + `TorchTPU`).
+- `vla_train_jobset.template.yaml` — System-2 SmolVLA fine-tuning on TPU v7x (`2x2x1`, `TorchTPU`, zero CUDA).
+- `warp_render_job.template.yaml` — Isolated Spot GPU kinematic replay rendering with MuJoCo Warp.
+- `vla_serve_v6e.template.yaml` — Shared internal TPU v6e (`1x1`, `vllm-torchtpu`) VLA inference service (`Qwen3-VL-2B-Instruct`).
+- `live_ui.template.yaml` — Shared CPU-only Microduck Live UI behind GKE Gateway + IAP, wired to the shared v6e service and Vertex AI Gemini via Workload Identity. See `SHARED_DEMO_GUIDE.md` for architecture, Cloud Run per-visitor isolation, and scale-to-zero notes.
 
 ## Local Setup
 

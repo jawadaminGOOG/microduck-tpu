@@ -242,3 +242,61 @@ class ExportConfig:
     @property
     def model_api(self) -> int:
         return 3 if (self.obs_dim, self.action_dim) == (65, 15) else 1
+
+
+@dataclass(frozen=True)
+class VlaConfig:
+    """Typed configuration for hierarchical SmolVLA training and evaluation."""
+
+    schema_version: str = "microduck-vla-v1"
+    fps: int = 10
+    chunk_size: int = 15
+    n_action_steps: int = 3
+    image_height: int = 256
+    image_width: int = 320
+    camera_fovy_deg: float = 70.0
+    max_text_tokens: int = 48
+    max_ttl_s: float = 0.35
+    skill_threshold: float = 0.70
+    done_threshold: float = 0.70
+    confirm_chunks: int = 2
+    batch_size: int = 8
+    max_steps: int = 2000
+    learning_rate: float = 1e-4
+    weight_decay: float = 1e-10
+    warmup_steps: int = 100
+    max_grad_norm: float = 10.0
+    freeze_vision_encoder: bool = True
+    train_expert_only: bool = True
+    seed: int = 0
+
+    def __post_init__(self) -> None:
+        if self.schema_version != "microduck-vla-v1":
+            raise ValueError(f"Unsupported schema_version={self.schema_version!r}.")
+        for name in ("fps", "chunk_size", "n_action_steps", "image_height", "image_width", "max_text_tokens", "confirm_chunks", "batch_size", "max_steps"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"VlaConfig.{name} must be a positive int, got {val!r}.")
+        if self.n_action_steps > self.chunk_size:
+            raise ValueError(
+                f"n_action_steps ({self.n_action_steps}) cannot exceed chunk_size ({self.chunk_size})."
+            )
+        for name in ("warmup_steps", "seed"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"VlaConfig.{name} must be a non-negative int, got {val!r}.")
+        if isinstance(self.camera_fovy_deg, bool) or not (10.0 < float(self.camera_fovy_deg) < 170.0):
+            raise ValueError(f"VlaConfig.camera_fovy_deg must be in (10, 170), got {self.camera_fovy_deg!r}.")
+        if isinstance(self.max_ttl_s, bool) or not math.isfinite(float(self.max_ttl_s)) or not (0.0 < float(self.max_ttl_s) <= 1.0):
+            raise ValueError(f"max_ttl_s must be in (0, 1.0], got {self.max_ttl_s!r}.")
+        for name in ("skill_threshold", "done_threshold"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not math.isfinite(float(val)) or not (0.0 < float(val) <= 1.0):
+                raise ValueError(f"VlaConfig.{name} must be in (0, 1.0], got {val!r}.")
+        for name in ("learning_rate", "max_grad_norm"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not math.isfinite(float(val)) or float(val) <= 0.0:
+                raise ValueError(f"VlaConfig.{name} must be finite and positive, got {val!r}.")
+        if isinstance(self.weight_decay, bool) or not math.isfinite(float(self.weight_decay)) or float(self.weight_decay) < 0.0:
+            raise ValueError(f"VlaConfig.weight_decay must be finite and non-negative, got {self.weight_decay!r}.")
+

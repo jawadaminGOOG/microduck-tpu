@@ -1,0 +1,135 @@
+# Shared internal TPU v6e Vision-Language-Action (VLA) inference endpoint.
+#
+# Serves Qwen/Qwen3-VL-2B-Instruct over an OpenAI-compatible /v1/chat/completions
+# API using vLLM + TorchTPU on a single TPU v6e chip (1x1, 32 GB HBM). Multiple
+# Microduck Live UI replicas share this ClusterIP service over internal VPC DNS.
+#
+# Substitute ${NAMESPACE}, ${VLA_IMAGE}, and ${MODEL_ID} with `envsubst` into a
+# git-ignored `*.local.yaml` file before applying.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: microduck-vla-serve
+  namespace: ${NAMESPACE}
+  labels:
+    app.kubernetes.io/name: microduck-vla-serve
+    app.kubernetes.io/component: vla-inference
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: microduck-vla-serve
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: microduck-vla-serve
+        app.kubernetes.io/component: vla-inference
+    spec:
+      # Prevent kubelet from injecting VLLM_PORT=tcp://... if a Service named 'vllm' exists in this namespace.
+      enableServiceLinks: false
+      nodeSelector:
+        cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+        cloud.google.com/gke-tpu-topology: 1x1
+      tolerations:
+        - key: google.com/tpu
+          operator: Exists
+          effect: NoSchedule
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: vla-server
+          image: ${VLA_IMAGE}
+          imagePullPolicy: IfNotPresent
+          command:
+            - vllm
+            - serve
+            - ${MODEL_ID}
+            - --host
+            - "0.0.0.0"
+            - --port
+            - "8000"
+            - --tensor-parallel-size
+            - "1"
+            - --dtype
+            - bfloat16
+            - --max-model-len
+            - "4096"
+            - --max-num-seqs
+            - "8"
+            - --limit-mm-per-prompt
+            - '{"image": 1}'
+            - --gpu-memory-utilization
+            - "0.85"
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          env:
+            - name: HF_HOME
+              value: /cache/hf
+            - name: VLLM_CACHE_ROOT
+              value: /cache/vllm
+            - name: VLLM_XLA_CACHE_PATH
+              value: /cache/xla
+            - name: TORCHINDUCTOR_CACHE_DIR
+              value: /cache/inductor
+            - name: VLLM_USE_DEEP_GEMM
+              value: "0"
+          # Equal CPU/memory requests and limits give Guaranteed QoS and avoid
+          # noisy-neighbor jitter on shared TPU hosts.
+          resources:
+            requests:
+              cpu: "8"
+              memory: "64Gi"
+              google.com/tpu: "1"
+            limits:
+              cpu: "8"
+              memory: "64Gi"
+              google.com/tpu: "1"
+          volumeMounts:
+            - name: dshm
+              mountPath: /dev/shm
+            - name: cache
+              mountPath: /cache
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 600
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+      volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+        - name: cache
+          emptyDir:
+            sizeLimit: 40Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: microduck-vla-serve
+  namespace: ${NAMESPACE}
+  labels:
+    app.kubernetes.io/name: microduck-vla-serve
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: microduck-vla-serve
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP

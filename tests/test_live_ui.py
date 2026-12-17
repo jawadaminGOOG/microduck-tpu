@@ -1362,3 +1362,147 @@ def test_local_intent_bare_run_does_not_hijack_other_skills() -> None:
         turn = backend_no_run.send_text(phrase)
         assert all(tc.name != "run_skill" for tc in turn.tool_calls)
     backend_no_run.close()
+
+
+@requires_assets
+def test_live_controller_vla_lifecycle_and_head_cam(tmp_path: Path) -> None:
+    """Integration checks for LiveSimController VLA guards, head_cam, scenario, and pipeline."""
+    from microduck_tpu.relay.session import CloudTurn, ScriptedLiveBackend, SessionConfig, ToolCall
+    from microduck_tpu.vla.pointing import ParsedInstruction, PointingDetection
+
+    class _StubGrounder:
+        def __init__(self) -> None:
+            self.last_latency_ms = 12.5
+            self.calls = 0
+
+        def parse_instruction(self, prompt: str) -> ParsedInstruction:
+            return ParsedInstruction(target=prompt)
+
+        def locate(self, rgb: np.ndarray, target: str) -> PointingDetection | None:
+            self.calls += 1
+            return PointingDetection(u_norm=0.5, v_bot_norm=0.6, bbox_1000=(450, 500, 550, 600))
+
+    walk = _write_zero_onnx(tmp_path / "walk.onnx")
+    grounder = _StubGrounder()
+
+    # vla_chunk_ttl_s > 0.35 rejected fail-fast
+    with pytest.raises(ValueError, match="0.35"):
+        LiveSimController(walk_onnx=walk, assets_dir=_DEFAULT_ASSETS, vla_grounder=grounder, vla_chunk_ttl_s=0.5)
+
+    # Invalid initial_scenario rejected fail-fast without leaking body/executors
+    with pytest.raises(ValueError, match="Unknown scenario"):
+        LiveSimController(
+            walk_onnx=walk,
+            assets_dir=_DEFAULT_ASSETS,
+            vla_grounder=grounder,
+            initial_scenario="does_not_exist",
+        )
+
+    async def _run() -> None:
+        static_dir = tmp_path / "static"
+        static_dir.mkdir()
+        (static_dir / "index.html").write_text("<!doctype html>ok", encoding="utf-8")
+
+        now_box = [100.0]
+        scripted = ScriptedLiveBackend(
+            routes={
+                "go orange": CloudTurn(
+                    spoken_text="On my way!",
+                    tool_calls=(ToolCall("approach_object", {"target": "orange ball"}),),
+                ),
+                "direct stop": CloudTurn(spoken_text="Stopping.", tool_calls=(ToolCall("stop"),)),
+            }
+        )
+        ctrl = LiveSimController(
+            walk_onnx=walk,
+            backends={"local_intent": LocalIntentBackend(), "gemini_vla": scripted},
+            active_backend="local_intent",
+            assets_dir=_DEFAULT_ASSETS,
+            session_config=SessionConfig(idle_timeout_s=5.0, max_session_s=20.0),
+            client_heartbeat_timeout_s=60.0,
+            enable_mjpeg=False,
+            clock=lambda: now_box[0],
+            vla_grounder=grounder,
+            vla_model_label="stub-vla",
+        )
+
+        render_calls = [0]
+
+        class _StubEgl:
+            def render_head_cam_sync(self, width: int = 320, height: int = 256, *, timeout_s: float = 5.0):
+                render_calls[0] += 1
+                return np.zeros((height, width, 3), dtype=np.uint8), b"\xff\xd8\xff\xe0stub\xff\xd9"
+
+            async def render_head_cam_jpeg(self, width: int = 320, height: int = 256) -> bytes:
+                render_calls[0] += 1
+                await asyncio.sleep(0.05)
+                return b"\xff\xd8\xff\xe0stub\xff\xd9"
+
+            def close(self) -> None:
+                pass
+
+        ctrl._egl = _StubEgl()  # type: ignore[assignment]
+        ctrl.body.start()
+        try:
+            ctrl.client.connect()
+            ctrl.daemon.enable(kp=200)
+            ctrl._step_once()
+            ctrl.register_client(1, asyncio.get_running_loop(), asyncio.Queue())
+            app = create_app(ctrl, static_dir=static_dir, manage_lifecycle=False)
+            async with TestClient(TestServer(app)) as client:
+                cfg = ctrl.get_config_payload()
+                assert cfg["vla_configured"] is True
+                assert cfg["mjpeg_available"] is False
+                assert len(cfg["scenarios"]) >= 5
+
+                # /api/head_cam.jpg rejects cross-origin & coalesces concurrent cold-cache renders
+                bad = await client.get("/api/head_cam.jpg", headers={"Origin": "https://evil.example"})
+                assert bad.status == 403
+                r1, r2, r3 = await asyncio.gather(
+                    client.get("/api/head_cam.jpg"),
+                    client.get("/api/head_cam.jpg"),
+                    client.get("/api/head_cam.jpg"),
+                )
+                assert r1.status == r2.status == r3.status == 200
+                assert render_calls[0] == 1
+
+                # Switch to gemini_vla auto-loads color_balls and exposes approach_object
+                sw = ctrl.set_backend("gemini_vla")
+                assert sw["ok"] and sw["active_scenario"] == "color_balls"
+                assert ctrl.get_pipeline_snapshot()["level"] == 3
+
+                # Direct non-visual command marks VLA & servo skipped
+                res_dir = await ctrl.submit_utterance("direct stop", trigger="text")
+                assert res_dir["ok"]
+                st_map = {s["id"]: s["status"] for s in ctrl.get_pipeline_snapshot()["stages"]}
+                assert st_map["vla"] == "skipped" and st_map["servo"] == "skipped"
+
+                # Silent audio (turn is None) does not leave planner stuck in running
+                res_aud = await ctrl.submit_audio_pcm(b"\x00\x00" * 160, sample_rate_hz=16000)
+                assert res_aud["ok"]
+                st_map = {s["id"]: s["status"] for s in ctrl.get_pipeline_snapshot()["stages"]}
+                assert st_map["planner"] == "done"
+
+                # Step once so posture refreshes from reset STAND keyframe (no background thread race)
+                ctrl._step_once()
+                res_vla = await ctrl.submit_utterance("go orange", trigger="text")
+                assert res_vla["ok"], res_vla
+                assert ctrl._vla_active is True
+                ctrl.trigger_estop("test_estop")
+                assert ctrl._vla_active is False
+                st_map = {s["id"]: s["status"] for s in ctrl.get_pipeline_snapshot()["stages"]}
+                assert st_map["safety"] == "blocked" and st_map["policy"] == "blocked"
+                ctrl.reset_estop(operator="tester", reset_pose=True)
+                ctrl._step_once()
+
+                # Session timeout during _execute_turn_sync deterministically cancels _vla_active
+                res_vla2 = await ctrl.submit_utterance("go orange", trigger="text")
+                assert res_vla2["ok"] and ctrl._vla_active is True, res_vla2
+                now_box[0] = 107.0  # > 5 s idle_timeout_s, < 60 s heartbeat timeout
+                res_wake = await ctrl.submit_utterance("no wake phrase", trigger="wake")
+                assert res_wake["ok"] is False and res_wake["code"] == "no_wake_word"
+                assert ctrl._vla_active is False
+        finally:
+            ctrl.close()
+
+    asyncio.run(_run())

@@ -26,7 +26,7 @@ from microduck_tpu.envs.layout import HEAD_YAW_CMD_MAX, MOUTH_CLOSED, MOUTH_OPEN
 from microduck_tpu.relay.protocol import TOF_COLS, TOF_ROWS, TOF_STATUS_VALID, TofFrame
 
 Posture = Literal["standing", "sitting", "fallen", "unknown"]
-MotionMode = Literal["manual", "follow_person"]
+MotionMode = Literal["manual", "follow_person", "vla_approach"]
 SkillPhase = Literal["idle", "hold", "unwind"]
 
 
@@ -45,6 +45,15 @@ class SafetyLimits:
         (-0.30, 0.30),                    # head_roll
     )
     max_head_rate: float = 2.5  # rad/s
+    body_limits: tuple[tuple[float, float], ...] = (
+        (0.0, 0.0),
+        (0.0, 0.0),
+        (0.0, 0.0),
+        (0.0, 0.0),
+        (0.0, 0.0),
+        (0.0, 0.0),
+    )
+    max_body_rate: float = 1.0  # rad/s or m/s slew limit for reserved 6-DoF body pose
     watchdog_timeout_s: float = 0.35
     tof_stop_mm: int = 220
     tof_slow_mm: int = 450
@@ -64,6 +73,7 @@ class SafetyLimits:
             ("max_lin_accel", self.max_lin_accel),
             ("max_ang_accel", self.max_ang_accel),
             ("max_head_rate", self.max_head_rate),
+            ("max_body_rate", self.max_body_rate),
             ("watchdog_timeout_s", self.watchdog_timeout_s),
             ("tof_stop_mm", self.tof_stop_mm),
             ("tof_slow_mm", self.tof_slow_mm),
@@ -77,8 +87,8 @@ class SafetyLimits:
                 raise ValueError(f"SafetyLimits.{name} must be a finite number, got {val!r}.")
         if self.max_vx <= 0 or self.min_vx > 0 or self.max_vy <= 0 or self.max_wz <= 0:
             raise ValueError("Invalid velocity limits in SafetyLimits.")
-        if self.max_lin_accel <= 0 or self.max_ang_accel <= 0 or self.max_head_rate <= 0:
-            raise ValueError("Acceleration and head-rate limits must be positive.")
+        if self.max_lin_accel <= 0 or self.max_ang_accel <= 0 or self.max_head_rate <= 0 or self.max_body_rate <= 0:
+            raise ValueError("Acceleration, head-rate, and body-rate limits must be positive.")
         if self.watchdog_timeout_s <= 0:
             raise ValueError("watchdog_timeout_s must be positive.")
         if self.tof_stale_timeout_s <= 0:
@@ -104,22 +114,26 @@ class SafetyLimits:
                 or not (0 <= s0 < s1 <= upper)
             ):
                 raise ValueError(f"{label} must satisfy 0 <= start < stop <= {upper}, got {sl!r}.")
-        if len(self.head_limits) != 4:
-            raise ValueError("head_limits must have 4 (lo, hi) pairs.")
-        for i, pair in enumerate(self.head_limits):
-            if len(pair) != 2:
-                raise ValueError(f"head_limits[{i}] must be a (lo, hi) pair.")
-            lo, hi = pair
-            if (
-                isinstance(lo, bool)
-                or isinstance(hi, bool)
-                or not isinstance(lo, (int, float))
-                or not isinstance(hi, (int, float))
-                or not math.isfinite(lo)
-                or not math.isfinite(hi)
-                or lo > hi
-            ):
-                raise ValueError(f"head_limits[{i}] must be finite with lo <= hi, got {pair!r}.")
+        for field_name, pairs, expected_len in (
+            ("head_limits", self.head_limits, 4),
+            ("body_limits", self.body_limits, 6),
+        ):
+            if len(pairs) != expected_len:
+                raise ValueError(f"{field_name} must have {expected_len} (lo, hi) pairs.")
+            for i, pair in enumerate(pairs):
+                if len(pair) != 2:
+                    raise ValueError(f"{field_name}[{i}] must be a (lo, hi) pair.")
+                lo, hi = pair
+                if (
+                    isinstance(lo, bool)
+                    or isinstance(hi, bool)
+                    or not isinstance(lo, (int, float))
+                    or not isinstance(hi, (int, float))
+                    or not math.isfinite(lo)
+                    or not math.isfinite(hi)
+                    or lo > hi
+                ):
+                    raise ValueError(f"{field_name}[{i}] must be finite with lo <= hi, got {pair!r}.")
 
 
 def classify_posture(
@@ -225,8 +239,33 @@ class TofObstacleGuard:
         self._last_frame = frame
         self._last_ts = self._clock()
 
-    def forward_scale(self, *, require_fresh: bool = False) -> tuple[float, int | None, str | None]:
+    def validate_overrides(
+        self,
+        stop_mm_override: int | None,
+        slow_mm_override: int | None,
+    ) -> tuple[int, int]:
+        """Validate and resolve optional ToF stop/slow overrides against ``self.limits``."""
+        for label, val in (("stop_mm_override", stop_mm_override), ("slow_mm_override", slow_mm_override)):
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int)):
+                raise ValueError(f"{label} must be an int or None, got {val!r}.")
+        stop_mm = self.limits.tof_stop_mm if stop_mm_override is None else int(stop_mm_override)
+        slow_mm = self.limits.tof_slow_mm if slow_mm_override is None else int(slow_mm_override)
+        if not (self.limits.tof_min_valid_mm < stop_mm < slow_mm):
+            raise ValueError(
+                f"Expected tof_min_valid_mm ({self.limits.tof_min_valid_mm}) < stop_mm < slow_mm, "
+                f"got {stop_mm} and {slow_mm}."
+            )
+        return stop_mm, slow_mm
+
+    def forward_scale(
+        self,
+        *,
+        require_fresh: bool = False,
+        stop_mm_override: int | None = None,
+        slow_mm_override: int | None = None,
+    ) -> tuple[float, int | None, str | None]:
         """Return ``(vx_scale_in_0_1, min_valid_mm, reason_or_none)``."""
+        stop_mm, slow_mm = self.validate_overrides(stop_mm_override, slow_mm_override)
         fail_closed = self.fail_closed_when_stale or require_fresh
         if self._last_frame is None or self._last_ts is None:
             if fail_closed:
@@ -251,12 +290,10 @@ class TofObstacleGuard:
             return 1.0, None, None
 
         min_mm = int(np.min(dist[valid]))
-        if min_mm <= self.limits.tof_stop_mm:
+        if min_mm <= stop_mm:
             return 0.0, min_mm, f"tof_stop:{min_mm}mm"
-        if min_mm < self.limits.tof_slow_mm:
-            frac = (min_mm - self.limits.tof_stop_mm) / float(
-                self.limits.tof_slow_mm - self.limits.tof_stop_mm
-            )
+        if min_mm < slow_mm:
+            frac = (min_mm - stop_mm) / float(slow_mm - stop_mm)
             return float(np.clip(frac, 0.0, 1.0)), min_mm, f"tof_slow:{min_mm}mm"
         return 1.0, min_mm, None
 
@@ -275,6 +312,25 @@ class SkillSpec:
     unwind_s: float = 1.5
     duration_s: float | None = None  # used when kind == "episodic"
     tof_forward_guard: bool = False
+    tof_override_stop_mm: int | None = None
+    tof_override_slow_mm: int | None = None
+
+    def __post_init__(self) -> None:
+        for label, val in (
+            ("tof_override_stop_mm", self.tof_override_stop_mm),
+            ("tof_override_slow_mm", self.tof_override_slow_mm),
+        ):
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 0):
+                raise ValueError(f"SkillSpec.{label} must be a non-negative int or None, got {val!r}.")
+        if (
+            self.tof_override_stop_mm is not None
+            and self.tof_override_slow_mm is not None
+            and self.tof_override_stop_mm >= self.tof_override_slow_mm
+        ):
+            raise ValueError(
+                f"SkillSpec.tof_override_stop_mm ({self.tof_override_stop_mm}) must be "
+                f"< tof_override_slow_mm ({self.tof_override_slow_mm})."
+            )
 
 
 @dataclass(frozen=True)
@@ -402,6 +458,7 @@ class SafeCommand:
     skill_phase: SkillPhase
     tof_min_mm: int | None
     reasons: tuple[str, ...] = field(default_factory=tuple)
+    body_pose: tuple[float, float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
 
 class SafetySupervisor:
@@ -424,13 +481,21 @@ class SafetySupervisor:
             self.limits, clock=clock, fail_closed_when_stale=tof_fail_closed
         )
         self.skills = SkillMutex(skills)
+        if skills:
+            for spec in skills.values():
+                if spec.tof_forward_guard:
+                    self.tof_guard.validate_overrides(
+                        spec.tof_override_stop_mm, spec.tof_override_slow_mm
+                    )
 
         self._req_twist = np.zeros(3, dtype=np.float64)
         self._req_head = np.zeros(4, dtype=np.float64)
+        self._req_body = np.zeros(6, dtype=np.float64)
         self._req_mouth = float(MOUTH_CLOSED)
         self._mode: MotionMode = "manual"
         self._cur_twist = np.zeros(3, dtype=np.float64)
         self._cur_head = np.zeros(4, dtype=np.float64)
+        self._cur_body = np.zeros(6, dtype=np.float64)
 
     def submit_velocity(
         self,
@@ -439,10 +504,11 @@ class SafetySupervisor:
         wz: float,
         *,
         mode: MotionMode = "manual",
+        feed_watchdog: bool = True,
     ) -> tuple[bool, str]:
         if self.estop.engaged:
             return False, f"estop:{self.estop.reason}"
-        if mode not in ("manual", "follow_person"):
+        if mode not in ("manual", "follow_person", "vla_approach"):
             return False, f"invalid_mode:{mode}"
         arr = np.array([vx, vy, wz], dtype=np.float64)
         if not np.isfinite(arr).all():
@@ -450,7 +516,8 @@ class SafetySupervisor:
             return False, "non_finite_twist"
         self._mode = mode
         self._req_twist = arr
-        self.watchdog.feed()
+        if feed_watchdog:
+            self.watchdog.feed()
         return True, "ok"
 
     def submit_head_pose(self, neck_p: float, head_p: float, head_y: float, head_r: float) -> tuple[bool, str]:
@@ -462,6 +529,20 @@ class SafetySupervisor:
         self._req_head = arr
         return True, "ok"
 
+    def submit_body_pose(self, *vals: float) -> tuple[bool, str]:
+        """Submit optional 6-DoF body pose command (clamped/slew-limited in ``step``)."""
+        if self.estop.engaged:
+            return False, f"estop:{self.estop.reason}"
+        if len(vals) != 6:
+            return False, "invalid_body_pose_len"
+        if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float, np.integer, np.floating)) for v in vals):
+            return False, "invalid_body_pose_type"
+        arr = np.array(vals, dtype=np.float64)
+        if not np.isfinite(arr).all():
+            return False, "non_finite_body_pose"
+        self._req_body = arr
+        return True, "ok"
+
     def submit_mouth(self, angle_rad: float) -> None:
         if math.isfinite(angle_rad):
             self._req_mouth = float(np.clip(angle_rad, MOUTH_CLOSED, MOUTH_OPEN))
@@ -469,24 +550,32 @@ class SafetySupervisor:
     def request_skill(self, name: str, *, posture: Posture, hold_s: float | None = None) -> tuple[bool, str]:
         if self.estop.engaged:
             return False, f"estop:{self.estop.reason}"
+        spec = self.skills._skills.get(name)
+        if spec is not None and spec.tof_forward_guard:
+            self.tof_guard.validate_overrides(spec.tof_override_stop_mm, spec.tof_override_slow_mm)
         ok, msg = self.skills.start(name, posture=posture, hold_s=hold_s)
         if ok:
             self._req_twist[:] = 0.0
+            self._req_body[:] = 0.0
             self.watchdog.feed()
         return ok, msg
 
     def stop_motion(self) -> None:
         self._req_twist[:] = 0.0
+        self._req_body[:] = 0.0
+        self._cur_body[:] = 0.0
         self._mode = "manual"
         self.skills.request_unwind()
         self.watchdog.feed()
 
     def reset_commands(self) -> None:
-        """Zero active motion, head, mouth, and skill state without clearing a latched E-STOP."""
+        """Zero active motion, head, body, mouth, and skill state without clearing a latched E-STOP."""
         self._req_twist[:] = 0.0
         self._cur_twist[:] = 0.0
         self._req_head[:] = 0.0
         self._cur_head[:] = 0.0
+        self._req_body[:] = 0.0
+        self._cur_body[:] = 0.0
         self._req_mouth = float(MOUTH_CLOSED)
         self._mode = "manual"
         self.skills.abort()
@@ -497,6 +586,8 @@ class SafetySupervisor:
         self._cur_twist[:] = 0.0
         self._req_head[:] = 0.0
         self._cur_head[:] = 0.0
+        self._req_body[:] = 0.0
+        self._cur_body[:] = 0.0
         self._req_mouth = float(MOUTH_CLOSED)
         self.skills.abort()
 
@@ -511,6 +602,8 @@ class SafetySupervisor:
             self._cur_twist[:] = 0.0
             self._req_head[:] = 0.0
             self._cur_head[:] = 0.0
+            self._req_body[:] = 0.0
+            self._cur_body[:] = 0.0
             self._req_mouth = float(MOUTH_CLOSED)
             self.skills.abort()
             return SafeCommand(
@@ -530,11 +623,15 @@ class SafetySupervisor:
         if active is not None:
             self._cur_twist[:] = 0.0
             self._cur_head[:] = 0.0
+            self._cur_body[:] = 0.0
             skill_tof_mm: int | None = None
             extra_reasons: list[str] = []
             spec = self.skills.active_spec
             if active.phase == "hold" and spec is not None and spec.tof_forward_guard:
-                tof_scale, skill_tof_mm, tof_reason = self.tof_guard.forward_scale()
+                tof_scale, skill_tof_mm, tof_reason = self.tof_guard.forward_scale(
+                    stop_mm_override=spec.tof_override_stop_mm,
+                    slow_mm_override=spec.tof_override_slow_mm,
+                )
                 if tof_scale == 0.0:
                     self.skills.request_unwind()
                     if tof_reason:
@@ -573,19 +670,23 @@ class SafetySupervisor:
         wd_expired = self.watchdog.is_expired()
         if wd_expired:
             self._req_twist[:] = 0.0
+            self._req_body[:] = 0.0
             target_twist = np.zeros(3, dtype=np.float64)
             # Immediate zeroing on watchdog expiry (do not coast on a dead relay).
             self._cur_twist[:] = 0.0
+            self._cur_body[:] = 0.0
             reasons.append("watchdog_expired")
         elif posture != "standing":
+            self._req_body[:] = 0.0
             target_twist = np.zeros(3, dtype=np.float64)
             self._cur_twist[:] = 0.0
+            self._cur_body[:] = 0.0
             reasons.append(f"posture_hold:{posture}")
         else:
             vx, vy, wz = float(self._req_twist[0]), float(self._req_twist[1]), float(self._req_twist[2])
-            if self._mode == "follow_person" and vx < 0.0:
+            if self._mode in ("follow_person", "vla_approach") and vx < 0.0:
                 vx = 0.0
-                reasons.append("follow_person_no_reverse")
+                reasons.append(f"{self._mode}_no_reverse")
             cvx = float(np.clip(vx, lim.min_vx, lim.max_vx))
             cvy = float(np.clip(vy, -lim.max_vy, lim.max_vy))
             cwz = float(np.clip(wz, -lim.max_wz, lim.max_wz))
@@ -594,7 +695,7 @@ class SafetySupervisor:
             target_twist = np.array([cvx, cvy, cwz], dtype=np.float64)
 
         tof_scale, tof_min_mm, tof_reason = self.tof_guard.forward_scale(
-            require_fresh=(self._mode == "follow_person")
+            require_fresh=(self._mode in ("follow_person", "vla_approach"))
         )
         if target_twist[0] > 0.0 and tof_scale < 1.0:
             target_twist[0] *= tof_scale
@@ -613,7 +714,7 @@ class SafetySupervisor:
             self._cur_twist[0] += float(np.clip(target_twist[0] - self._cur_twist[0], -max_dv, max_dv))
             self._cur_twist[1] += float(np.clip(target_twist[1] - self._cur_twist[1], -max_dv, max_dv))
             self._cur_twist[2] += float(np.clip(target_twist[2] - self._cur_twist[2], -max_dw, max_dw))
-            if self._mode == "follow_person" and self._cur_twist[0] < 0.0:
+            if self._mode in ("follow_person", "vla_approach") and self._cur_twist[0] < 0.0:
                 self._cur_twist[0] = 0.0
 
         # Clamp and rate-limit head pose.
@@ -623,6 +724,15 @@ class SafetySupervisor:
             if tgt != float(self._req_head[i]) and "head_clamped" not in reasons:
                 reasons.append("head_clamped")
             self._cur_head[i] += float(np.clip(tgt - self._cur_head[i], -max_dh, max_dh))
+
+        # Clamp and rate-limit reserved 6-DoF body pose.
+        if not wd_expired and posture == "standing":
+            max_db = lim.max_body_rate * dt
+            for i, (lo, hi) in enumerate(lim.body_limits):
+                tgt = float(np.clip(self._req_body[i], lo, hi))
+                if tgt != float(self._req_body[i]) and "body_clamped" not in reasons:
+                    reasons.append("body_clamped")
+                self._cur_body[i] += float(np.clip(tgt - self._cur_body[i], -max_db, max_db))
 
         return SafeCommand(
             policy=self.base_policy,
@@ -639,4 +749,5 @@ class SafetySupervisor:
             skill_phase="idle",
             tof_min_mm=tof_min_mm,
             reasons=tuple(reasons),
+            body_pose=tuple(float(v) for v in self._cur_body),
         )

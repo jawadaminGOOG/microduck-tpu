@@ -1,0 +1,43 @@
+# Container image for Microduck Live (CPU MuJoCo digital twin + aiohttp UI).
+#
+# ONNX policy weights, cached Three.js ES modules, and upstream Microduck MJCF/STL
+# meshes are intentionally NOT baked into this image (meshes are CC BY-NC-SA 4.0).
+# Mount them at runtime (or run scripts/fetch_assets.py in an initContainer / build step
+# inside your own private registry) and pass --walk-onnx, --skill-bank, --assets-dir,
+# and --threejs-dir.
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    MUJOCO_GL=osmesa \
+    PIP_NO_CACHE_DIR=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libosmesa6 \
+    libgl1 \
+    libegl1 \
+    libglib2.0-0 \
+    libgomp1 \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin microduck
+WORKDIR /app
+
+COPY pyproject.toml README.md ./
+COPY src ./src
+COPY scripts ./scripts
+COPY DESIGN.md ./
+
+RUN pip install --upgrade pip \
+    && pip install --no-deps . \
+    && pip install "numpy>=2.0" "onnx>=1.17" "onnxruntime>=1.20" \
+                   "mujoco>=3.10.0" "scipy>=1.14" "pillow>=10.0" \
+                   "aiohttp>=3.10" "google-genai>=1.0"
+
+USER microduck
+EXPOSE 8765
+
+# --allow-remote is required for container networking; ALWAYS place this service
+# behind an authenticated proxy such as Google Cloud Identity-Aware Proxy (IAP).
+ENTRYPOINT ["python3", "scripts/run_live_ui.py", "--host", "0.0.0.0", "--port", "8765", "--allow-remote"]

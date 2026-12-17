@@ -316,11 +316,12 @@ def build_tool_declarations(
     skill_names: Sequence[str],
     *,
     limits: SafetyLimits | None = None,
+    enable_vla: bool = False,
 ) -> list[dict[str, Any]]:
     """Bounded function-calling schema exposed to the cloud model (zero raw-torque tools)."""
     lim = limits or SafetyLimits()
     (np_lo, np_hi), (hp_lo, hp_hi), (hy_lo, hy_hi), (hr_lo, hr_hi) = lim.head_limits
-    return [
+    tools: list[dict[str, Any]] = [
         {
             "name": "set_velocity",
             "description": (
@@ -429,6 +430,54 @@ def build_tool_declarations(
             },
         },
     ]
+    if enable_vla:
+        tools.append(
+            {
+                "name": "approach_object",
+                "description": (
+                    "Hand off closed-loop visual navigation to the TPU Vision-Language-Action (VLA) "
+                    "model to walk to a visible object (e.g. 'orange ball', 'red cube', "
+                    "'yellow cylinder', 'tall red cylinder'), and optionally trigger one installed "
+                    "onboard skill on arrival. Use ONLY when the user asks to go to, approach, or "
+                    "interact with a visible object; for in-place skills or blind walking/turning, "
+                    "call run_skill or set_velocity directly."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "target": {
+                            "type": "STRING",
+                            "description": (
+                                "Concise visual phrase naming the target object (include color "
+                                "and shape, e.g. 'orange ball', 'red cube', 'tall red cylinder')."
+                            ),
+                        },
+                        "follow_up_skill": {
+                            "type": "STRING",
+                            "enum": ["none", *skill_names] if skill_names else ["none"],
+                            "description": (
+                                "Optional installed skill to run automatically once Microduck "
+                                "arrives at the object, or 'none'."
+                            ),
+                        },
+                    },
+                    "required": ["target"],
+                },
+            }
+        )
+    return tools
+
+
+VLA_SYSTEM_INSTRUCTION_ADDENDUM = (
+    " You also have the approach_object tool backed by a live Vision-Language-Action (VLA) model "
+    "running on TPU. Whenever the user asks to walk to, go to, head to, or approach a visible "
+    "object (optionally followed by a trick like bowing, tilting, peeking, crouching, or "
+    "stargazing), invoke ONE approach_object(target=..., follow_up_skill=...) call and do NOT "
+    "emit separate set_velocity or run_skill calls for that approach or follow-up. "
+    "Include both color and shape in target (for example 'red cube' or 'tall red cylinder'). "
+    "If the user requests a trick or walk with no target object (such as 'do a moonwalk' or "
+    "'owl look'), call run_skill or set_velocity directly without calling approach_object."
+)
 
 
 DEFAULT_SYSTEM_INSTRUCTION = (
@@ -486,12 +535,16 @@ class RelaySession:
         rec_led: RecLedController,
         config: SessionConfig | None = None,
         clock: Callable[[], float] = time.monotonic,
+        enable_vla: bool = False,
+        on_approach_object: Callable[[str, str | None, Posture], tuple[bool, str]] | None = None,
     ) -> None:
         self.backend = backend
         self.supervisor = supervisor
         self.rec_led = rec_led
         self.config = config or SessionConfig()
         self._clock = clock
+        self.enable_vla = bool(enable_vla)
+        self._on_approach_object = on_approach_object
 
         self._open = False
         self._opened_at: float = 0.0
@@ -564,10 +617,14 @@ class RelaySession:
             tools = build_tool_declarations(
                 self.supervisor.skills.registered_names,
                 limits=self.supervisor.limits,
+                enable_vla=self.enable_vla,
             )
+            sys_instr = self.config.system_instruction
+            if self.enable_vla:
+                sys_instr = f"{sys_instr}{VLA_SYSTEM_INSTRUCTION_ADDENDUM}"
             self.backend.open(
                 tool_declarations=tools,
-                system_instruction=self.config.system_instruction,
+                system_instruction=sys_instr,
             )
         except Exception as exc:
             self._close_reason = f"backend_open_failed:{exc}"
@@ -800,6 +857,30 @@ class RelaySession:
                     if not math.isfinite(dur) or dur <= 0.0:
                         raise ValueError(f"duration_s must be finite and positive, got {raw_dur!r}")
                 return True, "ok", {"text": text, "duration_s": dur}
+            if call.name == "approach_object":
+                if not self.enable_vla:
+                    return False, "forbidden_tool:approach_object", {}
+                raw_target = a.get("target")
+                if not isinstance(raw_target, str) or not raw_target.strip():
+                    raise ValueError("target must be a non-empty string")
+                target = raw_target.strip()
+                if len(target) > 120:
+                    raise ValueError("target exceeds 120 characters")
+                raw_skill = a.get("follow_up_skill")
+                follow_up: str | None
+                if raw_skill is None:
+                    follow_up = None
+                elif not isinstance(raw_skill, str):
+                    raise ValueError("follow_up_skill must be a string or null")
+                else:
+                    sk_clean = raw_skill.strip()
+                    if not sk_clean or sk_clean.lower() in ("none", "null"):
+                        follow_up = None
+                    elif sk_clean not in self.supervisor.skills.registered_names:
+                        return False, f"unknown_skill:{sk_clean}", {}
+                    else:
+                        follow_up = sk_clean
+                return True, "ok", {"target": target, "follow_up_skill": follow_up}
             return False, f"forbidden_tool:{call.name}", {}
         except (TypeError, ValueError, OverflowError) as exc:
             return False, f"invalid_args:{exc}", {}
@@ -845,6 +926,13 @@ class RelaySession:
             self._last_spoken = parsed["text"]
             self._speech_until = self._clock() + max(0.1, min(parsed["duration_s"], 10.0))
             ok, reason = True, "ok"
+        elif call.name == "approach_object":
+            if self._on_approach_object is None:
+                ok, reason = False, "vla_unavailable"
+            else:
+                ok, reason = self._on_approach_object(
+                    parsed["target"], parsed["follow_up_skill"], posture
+                )
         else:
             ok, reason = False, f"forbidden_tool:{call.name}"
         return DispatchRecord(tool=call.name, accepted=ok, reason=reason, args=dict(a))

@@ -40,6 +40,19 @@ cloud = [
     "google-cloud-storage>=2.18",
     "google-genai>=1.0",
 ]
+vla = [
+    "lerobot>=0.4.0",
+    "av>=13.0",
+    "pyarrow>=17.0",
+    "safetensors>=0.4",
+    "pillow>=10.0",
+    "peft>=0.14.0",
+]
+render-warp = [
+    "mujoco>=3.10.0",
+    "mujoco-warp>=4.1.0",
+    "warp-lang>=1.20.0",
+]
 dev = [
     "pytest>=8.0",
     "ruff>=0.8",

@@ -35,6 +35,14 @@
           </svg>
           <span>Stage</span>
         </button>
+        <button type="button" class="rail-btn" data-tab="scenes" aria-pressed="false" id="rail-btn-scenes">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3.5" y="4.5" width="7" height="7" rx="1"/>
+            <circle cx="17" cy="8" r="3.5"/>
+            <path d="M4 19.5h6.5M14 14.5h6v5h-6z"/>
+          </svg>
+          <span>Scenes</span>
+        </button>
         <button type="button" class="rail-btn" data-tab="skills" aria-pressed="false">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z"/>
@@ -67,9 +75,10 @@
     <header class="top-bar">
       <div class="top-left">
         <h1 class="app-title">Microduck Live</h1>
-        <div class="segmented" role="group" aria-label="Voice backend">
-          <button type="button" class="seg-btn is-active" id="btn-backend-local" data-backend="local_intent">Local Intent</button>
-          <button type="button" class="seg-btn" id="btn-backend-gemini" data-backend="gemini_genai">Gemini</button>
+        <div class="segmented" role="group" aria-label="Control level">
+          <button type="button" class="seg-btn is-active" id="btn-backend-local" data-backend="local_intent" aria-pressed="true">Local</button>
+          <button type="button" class="seg-btn" id="btn-backend-gemini" data-backend="gemini_genai" aria-pressed="false">Gemini</button>
+          <button type="button" class="seg-btn" id="btn-backend-vla" data-backend="gemini_vla" aria-pressed="false">Gemini + VLA</button>
         </div>
       </div>
 
@@ -142,6 +151,38 @@
       <!-- Dynamic 3D projection callout for live obstacle clearance -->
       <div class="stage-dist-tag is-hidden" id="stage-dist-tag">224 mm</div>
 
+      <!-- Real backend-driven command pipeline tracker -->
+      <section class="pipeline-card" id="pipeline-card" aria-label="Live command pipeline">
+        <div class="pipeline-head">
+          <div class="pipeline-head-left">
+            <span class="pipeline-level" id="pipeline-level">L1 · Local</span>
+            <span class="pipeline-caption" id="pipeline-caption">Matches phrases locally with zero cloud or vision calls.</span>
+          </div>
+          <div class="pipeline-head-right">
+            <span class="pipeline-note" id="pipeline-note" aria-live="polite"></span>
+            <button type="button" class="pipeline-toggle" id="btn-pipeline-toggle" aria-expanded="true" aria-controls="pipeline-track" aria-label="Toggle pipeline tracker" title="Collapse or expand pipeline tracker">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 10l4-4 4 4"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <ol class="pipeline-track" id="pipeline-track"></ol>
+      </section>
+
+      <!-- Head-camera PiP (shown in Gemini + VLA mode with live bbox_2d overlay) -->
+      <aside class="headcam-card is-hidden" id="headcam-card" aria-label="Microduck head camera view">
+        <div class="headcam-head">
+          <span class="headcam-title">Head camera</span>
+          <span class="headcam-meta" id="headcam-meta">standby</span>
+        </div>
+        <div class="headcam-frame">
+          <img id="headcam-img" class="headcam-img" alt="Microduck onboard head camera feed" width="200" height="160">
+          <canvas id="headcam-overlay" class="headcam-overlay" width="200" height="160" aria-hidden="true"></canvas>
+        </div>
+        <div class="headcam-foot" id="headcam-foot">Ready for visual target</div>
+      </aside>
+
       <!-- Floating bottom white voice & command bar -->
       <section class="voice-bar" aria-label="Voice and text command bar">
         <div class="voice-controls">
@@ -189,6 +230,16 @@
 
       <!-- STAGE PANEL (default 1:1 overview) -->
       <div class="drawer-panel" id="panel-stage">
+        <section class="drawer-sec is-hidden" id="stage-scene-sec">
+          <div class="sec-head">
+            <h3 class="sec-title">Scene</h3>
+            <span class="sec-meta" id="stage-scene-meta">VLA</span>
+          </div>
+          <label class="sr-only" for="stage-scene-select">Select demo scenario</label>
+          <select id="stage-scene-select" class="scene-select"></select>
+          <div class="prompt-chips" id="stage-prompt-chips"></div>
+        </section>
+
         <section class="drawer-sec">
           <div class="sec-head">
             <h3 class="sec-title">8×8 ToF</h3>
@@ -235,6 +286,12 @@
           <h3 class="sec-title">Audit</h3>
           <ul class="audit-list" id="audit-list-compact"></ul>
         </section>
+      </div>
+
+      <!-- SCENES PANEL -->
+      <div class="drawer-panel is-hidden" id="panel-scenes">
+        <p class="panel-note" id="scenes-panel-note">Load a prop layout and click a prompt to run Gemini + TPU v6e VLA end to end.</p>
+        <div class="scene-cards" id="scenes-detail-list"></div>
       </div>
 
       <!-- SKILLS PANEL -->

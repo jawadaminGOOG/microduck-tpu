@@ -7,15 +7,35 @@ const ui = {
   railBtns: Array.from(document.querySelectorAll('.rail-btn')),
   panels: {
     stage: $('panel-stage'),
+    scenes: $('panel-scenes'),
     skills: $('panel-skills'),
     safety: $('panel-safety'),
     audit: $('panel-audit'),
     settings: $('panel-settings'),
   },
+  railBtnScenes: $('rail-btn-scenes'),
   drawerTitle: $('drawer-title'),
   drawerSubtitle: $('drawer-subtitle'),
   btnBackendLocal: $('btn-backend-local'),
   btnBackendGemini: $('btn-backend-gemini'),
+  btnBackendVla: $('btn-backend-vla'),
+  pipelineCard: $('pipeline-card'),
+  pipelineLevel: $('pipeline-level'),
+  pipelineCaption: $('pipeline-caption'),
+  pipelineNote: $('pipeline-note'),
+  pipelineTrack: $('pipeline-track'),
+  btnPipelineToggle: $('btn-pipeline-toggle'),
+  headcamCard: $('headcam-card'),
+  headcamMeta: $('headcam-meta'),
+  headcamImg: $('headcam-img'),
+  headcamOverlay: $('headcam-overlay'),
+  headcamFoot: $('headcam-foot'),
+  stageSceneSec: $('stage-scene-sec'),
+  stageSceneMeta: $('stage-scene-meta'),
+  stageSceneSelect: $('stage-scene-select'),
+  stagePromptChips: $('stage-prompt-chips'),
+  scenesPanelNote: $('scenes-panel-note'),
+  scenesDetailList: $('scenes-detail-list'),
   recPill: $('rec-pill'),
   recLabel: $('rec-label'),
   sessionTimer: $('session-timer'),
@@ -98,7 +118,25 @@ const appState = {
   audioSampleRate: 16000,
   stageRafStarted: false,
   alertKind: null,
+  scenarios: [],
+  activeScenario: null,
+  sceneProps: [],
+  lastHeadCamSeq: 0,
+  lastHeadCamKey: '',
+  lastBackendRendered: null,
+  lastScenePropsSeq: 0,
+  lastPipeline: null,
+  pipelineCollapsed: false,
+  pendingPromptAfterScenario: null,
 };
+
+function clearPendingPrompt() {
+  appState.pendingPromptAfterScenario = null;
+}
+
+function isGeminiBackend(backendId) {
+  return backendId === 'gemini_genai' || backendId === 'gemini_vla';
+}
 
 function syncSliderFill(val) {
   const min = parseFloat(ui.obstacleSlider.min) || 0.25;
@@ -369,14 +407,301 @@ function renderSafetyBounds(cfg) {
   }
 }
 
+function renderPipeline(snap) {
+  if (!snap || !ui.pipelineTrack) return;
+  appState.lastPipeline = snap;
+  const isVla = snap.backend === 'gemini_vla';
+  ui.pipelineCard.classList.toggle('is-vla', isVla);
+  ui.pipelineLevel.textContent = `L${snap.level || 1} · ${snap.title || 'Local'}`;
+  ui.pipelineCaption.textContent = snap.caption || '';
+  if (snap.note) {
+    ui.pipelineNote.textContent = snap.note;
+  } else if (snap.input) {
+    ui.pipelineNote.textContent = `"${snap.input}"`;
+  } else {
+    ui.pipelineNote.textContent = 'Idle';
+  }
+
+  ui.pipelineTrack.replaceChildren();
+  const stages = Array.isArray(snap.stages) ? snap.stages : [];
+  stages.forEach((st, idx) => {
+    const li = document.createElement('li');
+    li.className = `pipe-step st-${st.status || 'idle'}`;
+    if (st.gate) li.classList.add('is-gate');
+
+    const rail = document.createElement('div');
+    rail.className = 'pipe-rail';
+    const node = document.createElement('span');
+    node.className = 'pipe-node';
+    node.textContent = st.status === 'skipped' ? '–' : String(idx + 1);
+    const line = document.createElement('span');
+    line.className = 'pipe-line';
+    line.setAttribute('aria-hidden', 'true');
+    rail.append(node, line);
+
+    const lbl = document.createElement('div');
+    lbl.className = 'pipe-label';
+    lbl.textContent = st.label || st.id;
+    if (st.gate) {
+      const tag = document.createElement('span');
+      tag.className = 'pipe-gate-tag';
+      tag.textContent = 'GATE';
+      lbl.appendChild(tag);
+    }
+
+    const det = document.createElement('div');
+    det.className = 'pipe-detail';
+    const msStr = typeof st.elapsed_ms === 'number' && Number.isFinite(st.elapsed_ms)
+      ? `${Math.round(st.elapsed_ms)} ms`
+      : '';
+    if (st.detail && msStr && !st.detail.includes('ms')) {
+      det.textContent = `${msStr} · ${st.detail}`;
+    } else {
+      det.textContent = st.detail || msStr || (st.status === 'idle' ? 'ready' : st.status);
+    }
+    det.title = det.textContent;
+
+    li.append(rail, lbl, det);
+    ui.pipelineTrack.appendChild(li);
+  });
+}
+
+function drawHeadCamOverlay(overlay) {
+  if (!ui.headcamOverlay) return;
+  const ctx = ui.headcamOverlay.getContext('2d');
+  const w = ui.headcamOverlay.width;
+  const h = ui.headcamOverlay.height;
+  ctx.clearRect(0, 0, w, h);
+  if (!overlay) return;
+
+  if (Array.isArray(overlay.bbox_1000) && overlay.bbox_1000.length === 4) {
+    const [x1, y1, x2, y2] = overlay.bbox_1000;
+    const rx = (x1 / 1000) * w;
+    const ry = (y1 / 1000) * h;
+    const rw = Math.max(2, ((x2 - x1) / 1000) * w);
+    const rh = Math.max(2, ((y2 - y1) / 1000) * h);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 3.5;
+    ctx.strokeRect(rx, ry, rw, rh);
+    ctx.strokeStyle = '#e85d1a';
+    ctx.lineWidth = 1.8;
+    ctx.strokeRect(rx, ry, rw, rh);
+  }
+  if (typeof overlay.u_norm === 'number' && typeof overlay.v_bot_norm === 'number') {
+    const cx = overlay.u_norm * w;
+    const cy = overlay.v_bot_norm * h;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 4.2, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#e85d1a';
+    ctx.fill();
+  }
+}
+
+function updateHeadCam(overlay, backendId) {
+  if (!ui.headcamCard) return;
+  const show = backendId === 'gemini_vla' && Boolean(appState.config?.vla_configured);
+  ui.headcamCard.classList.toggle('is-hidden', !show);
+  if (!show) return;
+
+  const ovKey = overlay ? JSON.stringify(overlay) : 'idle';
+  if (ovKey === appState.lastHeadCamKey && ui.headcamImg.getAttribute('src')) return;
+  appState.lastHeadCamKey = ovKey;
+
+  const st = overlay?.status || 'idle';
+  const active = st === 'starting' || st === 'tracking' || st === 'searching';
+  ui.headcamCard.classList.toggle('is-active', active);
+
+  const seq = typeof overlay?.head_cam_seq === 'number' ? overlay.head_cam_seq : 0;
+  if (seq > 0 && seq !== appState.lastHeadCamSeq) {
+    appState.lastHeadCamSeq = seq;
+    ui.headcamImg.src = `/api/head_cam.jpg?seq=${seq}`;
+  } else if (seq === 0 && !ui.headcamImg.getAttribute('src')) {
+    ui.headcamImg.src = '/api/head_cam.jpg?seq=init';
+  }
+
+  if (typeof overlay?.latency_ms === 'number') {
+    ui.headcamMeta.textContent = `${Math.round(overlay.latency_ms)} ms · c${overlay.cycle || 0}`;
+  } else {
+    ui.headcamMeta.textContent = st;
+  }
+
+  if (overlay?.target) {
+    const parts = [overlay.target];
+    if (typeof overlay.dist_m === 'number') {
+      const bDeg = typeof overlay.bearing_deg === 'number'
+        ? ` (${overlay.bearing_deg >= 0 ? '+' : ''}${overlay.bearing_deg.toFixed(0)}°)`
+        : '';
+      parts.push(`${overlay.dist_m.toFixed(2)} m${bDeg}`);
+    } else if (st === 'arrived') {
+      parts.push('arrived');
+    } else if (st === 'searching') {
+      parts.push('searching');
+    }
+    ui.headcamFoot.textContent = parts.join(' · ');
+  } else {
+    ui.headcamFoot.textContent = 'Ready for visual target';
+  }
+  drawHeadCamOverlay(overlay);
+}
+
+function runScenarioPrompt(scenarioId, promptText) {
+  const curBackend = appState.lastState?.backend || appState.config?.active_backend || 'local_intent';
+  if (scenarioId !== appState.activeScenario) {
+    appState.pendingPromptAfterScenario = { scenarioId, text: promptText };
+    if (!sendWs({ op: 'set_scenario', scenario_id: scenarioId, reset_robot: true })) {
+      clearPendingPrompt();
+    }
+    return;
+  }
+  if (curBackend !== 'gemini_vla' && appState.config?.vla_configured && scenarioId !== 'open_stage') {
+    appState.pendingPromptAfterScenario = { scenarioId, text: promptText };
+    if (!sendWs({ op: 'set_backend', backend: 'gemini_vla' })) {
+      clearPendingPrompt();
+    }
+    return;
+  }
+  clearPendingPrompt();
+  submitUtterance(promptText, 'text');
+}
+
+function makePromptChip(scenarioId, pr) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'prompt-chip';
+  btn.title = pr.text;
+  const lbl = document.createElement('span');
+  lbl.textContent = pr.label;
+  const tag = document.createElement('span');
+  tag.className = 'prompt-chip-tag';
+  tag.textContent = pr.uses_vla ? 'VLA' : 'Direct';
+  btn.append(lbl, tag);
+  btn.addEventListener('click', () => runScenarioPrompt(scenarioId, pr.text));
+  return btn;
+}
+
+function renderScenarios() {
+  const scenarios = appState.scenarios || [];
+  const activeId = appState.activeScenario;
+  const vlaReady = Boolean(appState.config?.vla_configured);
+  if (ui.railBtnScenes) {
+    ui.railBtnScenes.classList.toggle('is-hidden', !vlaReady);
+  }
+  if (!ui.scenesDetailList || !ui.stageSceneSelect || !ui.stagePromptChips) return;
+
+  ui.stageSceneSelect.replaceChildren();
+  ui.stagePromptChips.replaceChildren();
+  ui.scenesDetailList.replaceChildren();
+
+  if (!vlaReady || scenarios.length === 0) {
+    ui.stageSceneSec.classList.add('is-hidden');
+    return;
+  }
+
+  for (const sc of scenarios) {
+    const opt = document.createElement('option');
+    opt.value = sc.id;
+    opt.textContent = sc.title;
+    opt.selected = sc.id === activeId;
+    ui.stageSceneSelect.appendChild(opt);
+
+    if (sc.id === activeId) {
+      ui.stageSceneMeta.textContent = sc.props.length > 0 ? `${sc.props.length} props` : 'open';
+      for (const pr of sc.prompts || []) {
+        ui.stagePromptChips.appendChild(makePromptChip(sc.id, pr));
+      }
+    }
+
+    const card = document.createElement('div');
+    card.className = 'scene-card';
+    if (sc.id === activeId) card.classList.add('is-active');
+
+    const head = document.createElement('div');
+    head.className = 'scene-card-head';
+    const title = document.createElement('span');
+    title.className = 'scene-card-title';
+    title.textContent = sc.title;
+    const swatches = document.createElement('span');
+    swatches.className = 'scene-swatches';
+    for (const p of sc.props || []) {
+      const sw = document.createElement('span');
+      sw.className = `scene-swatch is-${p.shape}`;
+      const r = Math.round((p.rgba[0] ?? 0.5) * 255);
+      const g = Math.round((p.rgba[1] ?? 0.5) * 255);
+      const b = Math.round((p.rgba[2] ?? 0.5) * 255);
+      sw.style.backgroundColor = `rgb(${r}, ${g}, ${b})`;
+      sw.title = `${p.color_name} ${p.shape}`;
+      swatches.appendChild(sw);
+    }
+    head.append(title, swatches);
+
+    const sub = document.createElement('div');
+    sub.className = 'scene-card-sub';
+    sub.textContent = sc.subtitle;
+
+    const loadBtn = document.createElement('button');
+    loadBtn.type = 'button';
+    loadBtn.className = 'btn-outline btn-sm';
+    loadBtn.textContent = sc.id === activeId ? 'Reset scene' : `Load ${sc.title}`;
+    loadBtn.addEventListener('click', () => {
+      clearPendingPrompt();
+      sendWs({ op: 'set_scenario', scenario_id: sc.id, reset_robot: true });
+    });
+
+    const chips = document.createElement('div');
+    chips.className = 'prompt-chips';
+    for (const pr of sc.prompts || []) {
+      chips.appendChild(makePromptChip(sc.id, pr));
+    }
+
+    card.append(head, sub, loadBtn, chips);
+    ui.scenesDetailList.appendChild(card);
+  }
+}
+
 function updateBackendUI(backendId) {
-  ui.btnBackendLocal.classList.toggle('is-active', backendId === 'local_intent');
-  ui.btnBackendGemini.classList.toggle('is-active', backendId === 'gemini_genai');
-  const backends = appState.config?.backends || [];
-  const info = backends.find((b) => b.id === backendId);
-  ui.backendDisclosure.textContent = info
-    ? `${info.label}: ${info.detail}`
-    : `Active backend: ${backendId}`;
+  const vlaReady = Boolean(appState.config?.vla_configured);
+  const renderKey = `${backendId}|${vlaReady}`;
+  if (renderKey !== appState.lastBackendRendered) {
+    appState.lastBackendRendered = renderKey;
+    const btns = [
+      [ui.btnBackendLocal, 'local_intent'],
+      [ui.btnBackendGemini, 'gemini_genai'],
+      [ui.btnBackendVla, 'gemini_vla'],
+    ];
+    for (const [btn, id] of btns) {
+      if (!btn) continue;
+      const active = backendId === id;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+    if (ui.btnBackendVla) {
+      ui.btnBackendVla.title = vlaReady
+        ? `Gemini + TPU v6e VLA (${appState.config?.vla_model || 'remote endpoint'})`
+        : 'Start server with --vla-url and Gemini credentials to enable';
+    }
+    if (ui.stageSceneSec) {
+      ui.stageSceneSec.classList.toggle('is-hidden', !(backendId === 'gemini_vla' && vlaReady));
+    }
+    if (ui.cmdInput) {
+      if (backendId === 'gemini_vla') {
+        ui.cmdInput.placeholder = 'Say or type... (e.g. "Walk to the orange ball and take a deep bow")';
+      } else if (backendId === 'gemini_genai') {
+        ui.cmdInput.placeholder = 'Say or type... (e.g. "Walk forward, turn left, then bow")';
+      } else {
+        ui.cmdInput.placeholder = 'Say or type a command... (e.g. "walk forward")';
+      }
+    }
+    const backends = appState.config?.backends || [];
+    const info = backends.find((b) => b.id === backendId);
+    ui.backendDisclosure.textContent = info
+      ? `${info.label}: ${info.detail}`
+      : `Active backend: ${backendId}`;
+  }
+  updateHeadCam(appState.lastState?.vla_overlay, backendId);
 }
 
 // ---- Three.js WebGL2 Daylight Model Studio Scene ----
@@ -391,6 +716,8 @@ class MicroduckStage3D {
     this.robotTrackGroup = new THREE.Group(); // Tracks trunk XY & yaw on floor (z=0)
     this.obstacleMesh = null;
     this.obstacleHalf = [0.055, 0.065, 0.105];
+    this.propsGroup = new THREE.Group();
+    this.propsKey = '';
     this.dimLine = null;
     this.dimMidWorld = new THREE.Vector3();
     this.dimVisible = false;
@@ -437,7 +764,7 @@ class MicroduckStage3D {
     key.shadow.mapSize.set(1024, 1024);
     key.shadow.camera.near = 0.2;
     key.shadow.camera.far = 6.0;
-    const d = 1.1;
+    const d = 1.6;
     key.shadow.camera.left = -d;
     key.shadow.camera.right = d;
     key.shadow.camera.top = d;
@@ -630,7 +957,56 @@ class MicroduckStage3D {
     this.obstacleMesh.receiveShadow = true;
     this.obstacleMesh.visible = false;
     this.mjRoot.add(this.obstacleMesh);
+    this.mjRoot.add(this.propsGroup);
     this.ready = true;
+    if (Array.isArray(appState.sceneProps) && appState.sceneProps.length > 0) {
+      this.syncProps(appState.sceneProps);
+    }
+  }
+
+  syncProps(props) {
+    const list = Array.isArray(props) ? props : [];
+    const key = JSON.stringify(list);
+    if (key === this.propsKey) return;
+    this.propsKey = key;
+    while (this.propsGroup.children.length > 0) {
+      const child = this.propsGroup.children[0];
+      this.propsGroup.remove(child);
+      if (child.geometry) child.geometry.dispose();
+      if (child.material) child.material.dispose();
+    }
+    for (const p of list) {
+      let geo = null;
+      if (p.shape === 'sphere') {
+        geo = new THREE.SphereGeometry(p.size[0], 24, 18);
+      } else if (p.shape === 'box') {
+        geo = new THREE.BoxGeometry(p.size[0] * 2, p.size[1] * 2, p.size[2] * 2);
+      } else if (p.shape === 'cylinder') {
+        geo = new THREE.CylinderGeometry(p.size[0], p.size[0], p.size[1] * 2, 24);
+      } else {
+        continue;
+      }
+      const color = new THREE.Color().setRGB(
+        p.rgba[0],
+        p.rgba[1],
+        p.rgba[2],
+        THREE.SRGBColorSpace,
+      );
+      const mat = new THREE.MeshStandardMaterial({
+        color,
+        roughness: 0.42,
+        metalness: 0.04,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(p.pos[0], p.pos[1], p.pos[2]);
+      if (p.shape === 'cylinder') {
+        // Three.js CylinderGeometry is Y-up; mjRoot is Z-up.
+        mesh.rotation.x = Math.PI / 2;
+      }
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.propsGroup.add(mesh);
+    }
   }
 
   applyState(st) {
@@ -735,7 +1111,13 @@ class MicroduckStage3D {
     const desiredPos = new THREE.Vector3();
 
     if (mode === 'follow') {
-      desiredPos.set(rx + 0.54, 0.56, rz + 1.08);
+      const hasProps = appState.lastState?.backend === 'gemini_vla' && appState.sceneProps.length > 0;
+      if (hasProps) {
+        desiredTarget.set(rx + 0.44, 0.08, rz);
+        desiredPos.set(rx - 0.12, 0.88, rz + 1.56);
+      } else {
+        desiredPos.set(rx + 0.54, 0.56, rz + 1.08);
+      }
     } else if (mode === 'front') {
       desiredTarget.set(rx, 0.13, rz);
       desiredPos.set(rx + 0.76, 0.24, rz + 0.04);
@@ -1049,7 +1431,7 @@ async function startGeminiAudioPtt() {
   let ctx = null;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    if (gen !== appState.pttGen || appState.lastState?.backend !== 'gemini_genai') {
+    if (gen !== appState.pttGen || !isGeminiBackend(appState.lastState?.backend)) {
       stream.getTracks().forEach((t) => t.stop());
       if (gen === appState.pttGen) appState.pttPending = false;
       return;
@@ -1209,6 +1591,7 @@ function handleStateMessage(st) {
 
   ui.btnEstop.classList.toggle('is-latched', Boolean(st.estop));
   if (st.estop) {
+    clearPendingPrompt();
     showAlert(`E-STOP latched (${st.estop_reason || 'local_estop'}) — torque cut. Enter operator name to clear.`, { estop: true });
   } else if (appState.alertKind === 'estop') {
     hideAlert('estop');
@@ -1253,6 +1636,18 @@ function handleStateMessage(st) {
 
   // Active backend & caption (with live sequential queue preview when active)
   updateBackendUI(st.backend);
+  if (st.active_scenario && st.active_scenario !== appState.activeScenario) {
+    appState.activeScenario = st.active_scenario;
+    renderScenarios();
+  }
+  if (typeof st.scene_props_seq === 'number' && st.scene_props_seq > 0 && st.scene_props_seq !== appState.lastScenePropsSeq) {
+    appState.lastScenePropsSeq = st.scene_props_seq;
+    const scObj = (appState.scenarios || []).find((s) => s.id === st.active_scenario);
+    if (scObj && Array.isArray(scObj.props)) {
+      appState.sceneProps = scObj.props;
+      if (stage3d && stage3d.ready) stage3d.syncProps(scObj.props);
+    }
+  }
   if (st.last_summary) {
     const qSteps = Array.isArray(st.queue_steps) ? st.queue_steps : [];
     const qSuffix = st.queue_remaining > 0 && qSteps.length > 0
@@ -1289,6 +1684,40 @@ function connectWs() {
     try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.type === 'state') {
       handleStateMessage(msg);
+    } else if (msg.type === 'pipeline') {
+      renderPipeline(msg);
+    } else if (msg.type === 'scenario') {
+      appState.activeScenario = msg.scenario_id || null;
+      appState.sceneProps = Array.isArray(msg.scene_props) ? msg.scene_props : [];
+      if (typeof appState.lastState?.scene_props_seq === 'number') {
+        appState.lastScenePropsSeq = Math.max(appState.lastScenePropsSeq, appState.lastState.scene_props_seq);
+      }
+      if (stage3d && stage3d.ready) stage3d.syncProps(appState.sceneProps);
+      renderScenarios();
+    } else if (msg.type === 'ack' && (msg.op === 'set_scenario' || msg.op === 'set_backend')) {
+      const pending = appState.pendingPromptAfterScenario;
+      if (pending) {
+        if (!msg.ok) {
+          clearPendingPrompt();
+        } else if (msg.op === 'set_scenario' && msg.scenario_id === pending.scenarioId) {
+          const curBackend = appState.lastState?.backend || appState.config?.active_backend;
+          if (curBackend !== 'gemini_vla' && appState.config?.vla_configured && pending.scenarioId !== 'open_stage') {
+            if (!sendWs({ op: 'set_backend', backend: 'gemini_vla' })) clearPendingPrompt();
+          } else {
+            clearPendingPrompt();
+            submitUtterance(pending.text, 'text');
+          }
+        } else if (
+          msg.op === 'set_backend'
+          && msg.backend === 'gemini_vla'
+          && (!msg.active_scenario || msg.active_scenario === pending.scenarioId)
+        ) {
+          clearPendingPrompt();
+          submitUtterance(pending.text, 'text');
+        } else {
+          clearPendingPrompt();
+        }
+      }
     } else if (msg.type === 'audit' && msg.entry) {
       appState.audit.push(msg.entry);
       if (appState.audit.length > 200) appState.audit.shift();
@@ -1318,6 +1747,7 @@ function connectWs() {
         speakText(msg.spoken_text);
       }
     } else if (msg.type === 'error') {
+      clearPendingPrompt();
       showAlert(msg.message || 'Command rejected.', { kind: 'error' });
       window.setTimeout(() => {
         hideAlert('error');
@@ -1326,6 +1756,8 @@ function connectWs() {
   };
 
   ws.onclose = () => {
+    clearPendingPrompt();
+    appState.lastScenePropsSeq = 0;
     if (appState.heartbeatTimer) {
       clearInterval(appState.heartbeatTimer);
       appState.heartbeatTimer = null;
@@ -1341,6 +1773,7 @@ function switchTab(tab) {
   appState.activeTab = tab;
   const titles = {
     stage: 'Telemetry & Control',
+    scenes: 'Demo Scenarios',
     skills: 'Skills Bank',
     safety: 'Safety Supervisor',
     audit: 'Audit Log',
@@ -1363,13 +1796,36 @@ function bindEvents() {
   }
 
   ui.btnBackendLocal.addEventListener('click', () => {
+    clearPendingPrompt();
     cancelActivePtt();
     sendWs({ op: 'set_backend', backend: 'local_intent' });
   });
   ui.btnBackendGemini.addEventListener('click', () => {
+    clearPendingPrompt();
     cancelActivePtt();
     sendWs({ op: 'set_backend', backend: 'gemini_genai' });
   });
+  if (ui.btnBackendVla) {
+    ui.btnBackendVla.addEventListener('click', () => {
+      clearPendingPrompt();
+      cancelActivePtt();
+      sendWs({ op: 'set_backend', backend: 'gemini_vla' });
+    });
+  }
+  if (ui.btnPipelineToggle) {
+    ui.btnPipelineToggle.addEventListener('click', () => {
+      appState.pipelineCollapsed = !appState.pipelineCollapsed;
+      ui.pipelineCard.classList.toggle('is-collapsed', appState.pipelineCollapsed);
+      ui.btnPipelineToggle.setAttribute('aria-expanded', String(!appState.pipelineCollapsed));
+    });
+  }
+  if (ui.stageSceneSelect) {
+    ui.stageSceneSelect.addEventListener('change', () => {
+      clearPendingPrompt();
+      const scId = ui.stageSceneSelect.value;
+      if (scId) sendWs({ op: 'set_scenario', scenario_id: scId, reset_robot: true });
+    });
+  }
 
   if (ui.btnAlertDismiss) {
     ui.btnAlertDismiss.addEventListener('click', () => {
@@ -1377,8 +1833,8 @@ function bindEvents() {
     });
   }
 
-  ui.btnReset.addEventListener('click', () => sendWs({ op: 'reset_sim' }));
-  ui.btnEstop.addEventListener('click', () => sendWs({ op: 'estop', reason: 'ui_button' }));
+  ui.btnReset.addEventListener('click', () => { clearPendingPrompt(); sendWs({ op: 'reset_sim' }); });
+  ui.btnEstop.addEventListener('click', () => { clearPendingPrompt(); sendWs({ op: 'estop', reason: 'ui_button' }); });
   ui.btnClearEstop.addEventListener('click', () => {
     const op = ui.estopOperator.value.trim();
     if (!op) {
@@ -1391,6 +1847,7 @@ function bindEvents() {
 
   window.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
+      clearPendingPrompt();
       sendWs({ op: 'estop', reason: 'esc_hotkey' });
     }
   });
@@ -1402,7 +1859,7 @@ function bindEvents() {
   // Push to Talk (click-toggle so both laptop trackpads and mic tests work smoothly)
   ui.btnPtt.addEventListener('click', () => {
     if (appState.pttPending) return;
-    const isGemini = appState.lastState?.backend === 'gemini_genai';
+    const isGemini = isGeminiBackend(appState.lastState?.backend);
     if (!appState.pttActive) {
       if (isGemini) startGeminiAudioPtt();
       else startWebSpeechPtt();
@@ -1419,12 +1876,14 @@ function bindEvents() {
     ev.preventDefault();
     const val = ui.cmdInput.value.trim();
     if (!val) return;
+    clearPendingPrompt();
     submitUtterance(val, 'text');
     ui.cmdInput.value = '';
   });
 
   for (const btn of ui.quickBtns) {
     btn.addEventListener('click', () => {
+      clearPendingPrompt();
       if (btn.dataset.op === 'stop') sendWs({ op: 'stop' });
       else if (btn.dataset.skill) sendWs({ op: 'quick_skill', name: btn.dataset.skill });
       else if (btn.dataset.cmd) submitUtterance(btn.dataset.cmd, 'ptt');
@@ -1496,6 +1955,9 @@ async function boot() {
   appState.sceneMeta = data.scene;
   appState.config = data.config;
   appState.audit = data.config.audit || [];
+  appState.scenarios = Array.isArray(data.config.scenarios) ? data.config.scenarios : [];
+  appState.activeScenario = data.config.active_scenario || null;
+  appState.sceneProps = Array.isArray(data.config.scene_props) ? data.config.scene_props : [];
 
   ui.drawerSubtitle.textContent = data.config.robot_label || 'Microduck-01';
   if (!data.config.mjpeg_available) {
@@ -1504,6 +1966,8 @@ async function boot() {
   renderSafetyBounds(data.config);
   renderSkills(data.config.skills || [], data.state?.policy || 'walk');
   renderAudit();
+  renderScenarios();
+  if (data.config.pipeline) renderPipeline(data.config.pipeline);
   updateBackendUI(data.config.active_backend || 'local_intent');
 
   if (data.state) {

@@ -14,6 +14,8 @@ build/
 deploy/local.env
 deploy/*.local.yaml
 deploy/*.local.sh
+deploy/**/*.local.yaml
+deploy/**/*.local.sh
 
 # Training outputs, checkpoints, assets & media
 checkpoints/
@@ -26,6 +28,9 @@ skill_bank/
 *.onnx
 *.pt
 *.pkl
+*.safetensors
+*.npz
+*.parquet
 *.mp4
 *.gif
 !progressions/*.gif

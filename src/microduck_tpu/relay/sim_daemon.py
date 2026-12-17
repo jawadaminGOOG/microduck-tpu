@@ -159,7 +159,7 @@ class SimRobotDaemon:
                 self._last_action,
                 np.asarray(cmd.twist, dtype=np.float32),
                 np.asarray(cmd.head_pose, dtype=np.float32),
-                np.zeros(6, dtype=np.float32),
+                np.asarray(cmd.body_pose, dtype=np.float32),
                 np.array([cmd.mouth_cmd], dtype=np.float32),
             ]
         )
@@ -195,6 +195,7 @@ class BamDuckBodyServer:
         step_on_write: bool = True,
         seed: int = 0,
         offscreen_size: tuple[int, int] | None = None,
+        spec_hook: Callable[[Any], None] | None = None,
     ) -> None:
         import mujoco
 
@@ -215,7 +216,8 @@ class BamDuckBodyServer:
         self._obstacle_x_m: float | None = None
         self._obstacle_y_m: float = 0.0
 
-        spec_hook: Callable[[Any], None] | None = None
+        user_spec_hook = spec_hook
+        combined_spec_hook: Callable[[Any], None] | None = user_spec_hook
         if obstacle_x_m is not None or enable_obstacle_geom:
             if obstacle_x_m is not None:
                 obs_x = float(obstacle_x_m)
@@ -226,6 +228,8 @@ class BamDuckBodyServer:
             init_x = self._obstacle_x_m
 
             def _add_obstacle(spec: Any) -> None:
+                if user_spec_hook is not None:
+                    user_spec_hook(spec)
                 box = spec.worldbody.add_geom()
                 box.name = "sim_obstacle"
                 box.type = mujoco.mjtGeom.mjGEOM_BOX
@@ -240,7 +244,7 @@ class BamDuckBodyServer:
                     box.contype = 0
                     box.conaffinity = 0
 
-            spec_hook = _add_obstacle
+            combined_spec_hook = _add_obstacle
 
         self.model, self.layout, _, _ = build_prod_model(
             variant=variant,
@@ -253,7 +257,7 @@ class BamDuckBodyServer:
             maxhullvert=None,
             keep_positive_frictionloss=False,
             offscreen_size=offscreen_size,
-            spec_hook=spec_hook,
+            spec_hook=combined_spec_hook,
         )
 
         self.data = mujoco.MjData(self.model)

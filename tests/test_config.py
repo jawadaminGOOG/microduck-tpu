@@ -156,3 +156,39 @@ def test_assert_jax_cpu_backend_rejects_non_cpu(monkeypatch):
         assert_jax_cpu_backend(check_env_only=True)
     monkeypatch.setenv("JAX_PLATFORMS", "cpu")
     assert_jax_cpu_backend(check_env_only=True)
+
+
+def test_vla_config_guards():
+    from microduck_tpu.config import VlaConfig
+
+    cfg = VlaConfig()
+    assert cfg.max_steps == 2000 and cfg.warmup_steps == 100
+    with pytest.raises(ValueError, match="schema_version"):
+        VlaConfig(schema_version="bad")
+    for field in ("fps", "chunk_size", "n_action_steps", "image_height", "image_width", "max_text_tokens", "confirm_chunks", "batch_size", "max_steps"):
+        with pytest.raises(ValueError, match=field):
+            VlaConfig(**{field: 0})
+        with pytest.raises(ValueError, match=field):
+            VlaConfig(**{field: True})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="cannot exceed chunk_size"):
+        VlaConfig(chunk_size=4, n_action_steps=5)
+    for field in ("warmup_steps", "seed"):
+        with pytest.raises(ValueError, match=field):
+            VlaConfig(**{field: -1})
+    with pytest.raises(ValueError, match="camera_fovy_deg"):
+        VlaConfig(camera_fovy_deg=5.0)
+    with pytest.raises(ValueError, match="camera_fovy_deg"):
+        VlaConfig(camera_fovy_deg=True)  # type: ignore[arg-type]
+    for bad in (0.0, 1.5, float("nan"), True):
+        with pytest.raises(ValueError, match="max_ttl_s"):
+            VlaConfig(max_ttl_s=bad)  # type: ignore[arg-type]
+    for field in ("skill_threshold", "done_threshold"):
+        for bad in (0.0, 1.2, float("nan"), True):
+            with pytest.raises(ValueError, match=field):
+                VlaConfig(**{field: bad})  # type: ignore[arg-type]
+    for field in ("learning_rate", "max_grad_norm"):
+        for bad in (0.0, -1.0, float("inf"), True):
+            with pytest.raises(ValueError, match=field):
+                VlaConfig(**{field: bad})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="weight_decay"):
+        VlaConfig(weight_decay=-0.1)
