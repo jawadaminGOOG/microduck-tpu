@@ -410,8 +410,13 @@ function renderSafetyBounds(cfg) {
 function renderPipeline(snap) {
   if (!snap || !ui.pipelineTrack) return;
   appState.lastPipeline = snap;
+  const wasHidden = ui.pipelineCard.classList.contains('is-hidden');
+  ui.pipelineCard.classList.remove('is-hidden');
   const isVla = snap.backend === 'gemini_vla';
   ui.pipelineCard.classList.toggle('is-vla', isVla);
+  if (wasHidden && stage3d) {
+    requestAnimationFrame(() => stage3d.resize());
+  }
   ui.pipelineLevel.textContent = `L${snap.level || 1} · ${snap.title || 'Local'}`;
   ui.pipelineCaption.textContent = snap.caption || '';
   if (snap.note) {
@@ -568,6 +573,16 @@ function runScenarioPrompt(scenarioId, promptText) {
   submitUtterance(promptText, 'text');
 }
 
+function makePromptPill(scenarioId, pr) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'prompt-pill';
+  btn.title = pr.text;
+  btn.textContent = pr.label;
+  btn.addEventListener('click', () => runScenarioPrompt(scenarioId, pr.text));
+  return btn;
+}
+
 function makePromptChip(scenarioId, pr) {
   const btn = document.createElement('button');
   btn.type = 'button';
@@ -609,9 +624,11 @@ function renderScenarios() {
     ui.stageSceneSelect.appendChild(opt);
 
     if (sc.id === activeId) {
-      ui.stageSceneMeta.textContent = sc.props.length > 0 ? `${sc.props.length} props` : 'open';
+      if (ui.stageSceneMeta) {
+        ui.stageSceneMeta.textContent = sc.props.length > 0 ? `${sc.props.length} props` : 'open';
+      }
       for (const pr of sc.prompts || []) {
-        ui.stagePromptChips.appendChild(makePromptChip(sc.id, pr));
+        ui.stagePromptChips.appendChild(makePromptPill(sc.id, pr));
       }
     }
 
@@ -666,6 +683,7 @@ function updateBackendUI(backendId) {
   const vlaReady = Boolean(appState.config?.vla_configured);
   const renderKey = `${backendId}|${vlaReady}`;
   if (renderKey !== appState.lastBackendRendered) {
+    const prevBackend = appState.lastBackendRendered ? appState.lastBackendRendered.split('|')[0] : null;
     appState.lastBackendRendered = renderKey;
     const btns = [
       [ui.btnBackendLocal, 'local_intent'],
@@ -700,6 +718,9 @@ function updateBackendUI(backendId) {
     ui.backendDisclosure.textContent = info
       ? `${info.label}: ${info.detail}`
       : `Active backend: ${backendId}`;
+    if (prevBackend && prevBackend !== backendId && stage3d && stage3d.ready && appState.cameraMode === 'follow') {
+      stage3d.applyCameraPreset('follow', true);
+    }
   }
   updateHeadCam(appState.lastState?.vla_overlay, backendId);
 }
@@ -1113,8 +1134,8 @@ class MicroduckStage3D {
     if (mode === 'follow') {
       const hasProps = appState.lastState?.backend === 'gemini_vla' && appState.sceneProps.length > 0;
       if (hasProps) {
-        desiredTarget.set(rx + 0.44, 0.08, rz);
-        desiredPos.set(rx - 0.12, 0.88, rz + 1.56);
+        desiredTarget.set(rx + 0.46, 0.08, rz);
+        desiredPos.set(rx - 0.16, 0.84, rz + 1.52);
       } else {
         desiredPos.set(rx + 0.54, 0.56, rz + 1.08);
       }
@@ -1256,7 +1277,7 @@ async function setRendererMode(mode) {
       img.id = 'stage-mjpeg';
       img.className = 'stage-mjpeg';
       img.alt = 'Server-side EGL simulation stream';
-      ui.stageViewport.insertBefore(img, ui.stageCanvas.nextSibling);
+      ui.stageCanvas.parentNode.insertBefore(img, ui.stageCanvas.nextSibling);
       ui.stageMjpeg = img;
     }
     ui.stageMjpeg.src = `/api/frame.mjpg?t=${Date.now()}`;
@@ -1692,7 +1713,10 @@ function connectWs() {
       if (typeof appState.lastState?.scene_props_seq === 'number') {
         appState.lastScenePropsSeq = Math.max(appState.lastScenePropsSeq, appState.lastState.scene_props_seq);
       }
-      if (stage3d && stage3d.ready) stage3d.syncProps(appState.sceneProps);
+      if (stage3d && stage3d.ready) {
+        stage3d.syncProps(appState.sceneProps);
+        if (appState.cameraMode === 'follow') stage3d.applyCameraPreset('follow', true);
+      }
       renderScenarios();
     } else if (msg.type === 'ack' && (msg.op === 'set_scenario' || msg.op === 'set_backend')) {
       const pending = appState.pendingPromptAfterScenario;
@@ -1817,6 +1841,7 @@ function bindEvents() {
       appState.pipelineCollapsed = !appState.pipelineCollapsed;
       ui.pipelineCard.classList.toggle('is-collapsed', appState.pipelineCollapsed);
       ui.btnPipelineToggle.setAttribute('aria-expanded', String(!appState.pipelineCollapsed));
+      if (stage3d) requestAnimationFrame(() => stage3d.resize());
     });
   }
   if (ui.stageSceneSelect) {
@@ -1934,6 +1959,11 @@ function bindEvents() {
   window.addEventListener('resize', () => {
     if (stage3d) stage3d.resize();
   });
+  if (typeof ResizeObserver !== 'undefined' && ui.stageCanvas?.parentElement) {
+    new ResizeObserver(() => {
+      if (stage3d) stage3d.resize();
+    }).observe(ui.stageCanvas.parentElement);
+  }
   window.addEventListener('pagehide', () => {
     cancelActivePtt();
     stopWakeListener();
@@ -1977,6 +2007,9 @@ async function boot() {
   const params = new URLSearchParams(window.location.search);
   const wantRenderer = params.get('renderer') || data.config.default_renderer || 'webgl';
   await setRendererMode(wantRenderer);
+  if (stage3d && stage3d.ready && appState.cameraMode === 'follow') {
+    stage3d.applyCameraPreset('follow', true);
+  }
   connectWs();
 }
 

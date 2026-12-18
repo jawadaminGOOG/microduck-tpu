@@ -92,8 +92,15 @@ def test_prop_pool_spec_hook_and_apply() -> None:
     mujoco = pytest.importorskip("mujoco")
     xml = """
     <mujoco>
+      <visual>
+        <headlight diffuse="0.3 0.3 0.3" ambient="0.15 0.15 0.15"/>
+      </visual>
+      <asset>
+        <texture name="groundplane" type="2d" builtin="checker" rgb1="0.1 0.2 0.3" rgb2="0.2 0.3 0.4" width="64" height="64"/>
+        <material name="groundplane" texture="groundplane" reflectance="0.2"/>
+      </asset>
       <worldbody>
-        <geom name="floor" type="plane" size="5 5 0.1"/>
+        <geom name="floor" type="plane" size="5 5 0.1" material="groundplane"/>
         <body name="head" pos="0 0 0.22">
           <camera name="head_camera" pos="0 0 0" quat="0 0 -1 0"/>
         </body>
@@ -102,7 +109,12 @@ def test_prop_pool_spec_hook_and_apply() -> None:
     """
     spec = mujoco.MjSpec.from_string(xml)
     prop_pool_spec_hook(spec)
+    # Preserve default checkerboard floor and headlight so MJPEG fallback never washes out.
+    gp_tex = next(t for t in spec.textures if t.name == "groundplane")
+    assert list(gp_tex.rgb1) == pytest.approx([0.1, 0.2, 0.3])
+    assert list(spec.visual.headlight.diffuse) == pytest.approx([0.3, 0.3, 0.3])
     model = spec.compile()
+    assert int(model.geom_matid[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")]) >= 0
     data = mujoco.MjData(model)
     pool = resolve_prop_pool_ids(model)
     for sh in POOL_SHAPES:

@@ -403,7 +403,18 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 /* ---- Central 3D Stage ---- */
 .stage-viewport {
   grid-area: stage;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--stage-top);
+}
+
+.stage-canvas-wrap {
   position: relative;
+  flex: 1 1 0;
+  min-height: 0;
   overflow: hidden;
   background:
     radial-gradient(ellipse 68% 58% at 54% 46%, rgba(255, 255, 255, 0.72) 0%, rgba(240, 243, 246, 0.25) 56%, rgba(196, 204, 212, 0.0) 100%),
@@ -419,7 +430,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 }
 
 .stage-mjpeg {
-  object-fit: contain;
+  object-fit: cover;
   background: #1b2430;
 }
 
@@ -473,7 +484,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   top: 16px;
   right: 16px;
   max-width: 390px;
-  z-index: 12;
+  z-index: 14;
   background: var(--surface);
   border: 1px solid var(--crimson-border);
   border-radius: var(--radius-md);
@@ -482,6 +493,20 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.stage-canvas-wrap:has(.headcam-card:not(.is-hidden)) .stage-alert {
+  right: 222px;
+  max-width: min(360px, calc(100% - 520px));
+}
+
+@media (max-width: 1240px) {
+  .stage-canvas-wrap:has(.headcam-card:not(.is-hidden)) .stage-alert {
+    top: 64px;
+    left: 16px;
+    right: auto;
+    max-width: min(360px, calc(100% - 240px));
+  }
 }
 
 .stage-alert-head {
@@ -1040,35 +1065,31 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   color: var(--ink-secondary);
 }
 
-/* ---- Real Pipeline Tracker (sharp editorial node-line in DESIGN.md tokens) ---- */
-.pipeline-card {
-  position: absolute;
-  top: 62px;
-  left: 16px;
-  z-index: 8;
-  max-width: min(820px, calc(100% - 32px));
-  min-width: min(460px, calc(100% - 32px));
+/* ---- Docked Flat Pipeline Bar (zero floating clutter over 3D stage) ---- */
+.pipeline-dock {
+  flex: 0 0 auto;
   background: var(--surface);
-  border: 1px solid var(--hairline);
-  border-top: 2px solid var(--rail-bg);
-  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
-  box-shadow: var(--shadow-float);
-  padding: 7px 11px 8px;
+  border-bottom: 1px solid var(--hairline);
+  padding: 6px 16px 7px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  transition: border-top-color 140ms ease-out;
+  gap: 5px;
+  z-index: 10;
 }
 
-.pipeline-card.is-vla {
-  border-top-color: var(--orange-accent);
+.pipeline-dock.is-vla {
+  border-bottom-color: var(--orange-border);
 }
 
-.pipeline-card.is-collapsed .pipeline-track {
+.pipeline-dock.is-collapsed {
+  padding-bottom: 6px;
+}
+
+.pipeline-dock.is-collapsed .pipeline-track {
   display: none;
 }
 
-.pipeline-card.is-collapsed .pipeline-toggle svg {
+.pipeline-dock.is-collapsed .pipeline-toggle svg {
   transform: rotate(180deg);
 }
 
@@ -1077,6 +1098,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-height: 22px;
 }
 
 .pipeline-head-left {
@@ -1089,10 +1111,20 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .pipeline-level {
   font-size: 12px;
   font-weight: 700;
-  letter-spacing: 0.02em;
   color: var(--ink-primary);
+  background: var(--surface-subtle);
+  border: 1px solid var(--hairline);
+  border-radius: 4px;
+  padding: 0 6px;
+  line-height: 1.5;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.pipeline-dock.is-vla .pipeline-level {
+  background: var(--orange-tint);
+  border-color: var(--orange-border);
+  color: var(--orange-btn);
 }
 
 .pipeline-caption {
@@ -1116,14 +1148,17 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   color: var(--ink-muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .pipeline-toggle {
   width: 24px;
   height: 24px;
   border: 1px solid var(--hairline);
-  border-radius: 4px;
-  background: var(--surface-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
   color: var(--ink-secondary);
   display: grid;
   place-items: center;
@@ -1132,6 +1167,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 }
 
 .pipeline-toggle:hover {
+  background: var(--surface-subtle);
   color: var(--ink-primary);
   border-color: var(--hairline-strong);
 }
@@ -1143,7 +1179,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .pipeline-track {
   list-style: none;
   margin: 0;
-  padding: 2px 0 0;
+  padding: 1px 0 0;
   display: flex;
   align-items: flex-start;
   gap: 0;
@@ -1158,20 +1194,20 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .pipe-step {
   position: relative;
   flex: 1 1 0;
-  min-width: 102px;
+  min-width: 96px;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  padding-right: 14px;
+  padding-right: 12px;
 }
 
 .pipe-step.is-gate {
-  min-width: 120px;
+  min-width: 118px;
 }
 
 .pipe-step:last-child {
   flex: 0 1 auto;
-  min-width: 96px;
+  min-width: 92px;
   padding-right: 0;
 }
 
@@ -1179,12 +1215,12 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   width: 100%;
   display: flex;
   align-items: center;
-  margin-bottom: 4px;
+  margin-bottom: 3px;
 }
 
 .pipe-node {
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   border: 1.5px solid var(--hairline-strong);
   background: var(--surface);
@@ -1201,14 +1237,14 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .pipe-step.is-gate .pipe-node {
   border-width: 2px;
   border-color: var(--ink-primary);
-  box-shadow: inset 0 0 0 2px var(--surface);
+  box-shadow: inset 0 0 0 1.5px var(--surface);
 }
 
 .pipe-line {
   flex: 1;
   height: 1.5px;
   background: var(--hairline);
-  margin: 0 4px;
+  margin: 0 5px;
 }
 
 .pipe-step:last-child .pipe-line {
@@ -1226,14 +1262,15 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .pipe-gate-tag {
   display: inline-block;
   margin-left: 4px;
-  padding: 0 3px;
+  padding: 0 4px;
+  border-radius: 4px;
   font-size: 11px;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
   text-transform: uppercase;
   color: var(--surface);
   background: var(--rail-bg);
-  line-height: 1.25;
+  line-height: 1.2;
 }
 
 .pipe-detail {
@@ -1245,7 +1282,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 100%;
-  min-height: 14px;
+  min-height: 13px;
 }
 
 /* Status styling strictly inside Two-Signal Rule */
@@ -1308,26 +1345,25 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   font-weight: 600;
 }
 
-/* ---- Head-camera PiP (Gemini + VLA mode) ---- */
+/* ---- Head-camera PiP (top-right empty cyclorama in Gemini + VLA mode) ---- */
 .headcam-card {
   position: absolute;
+  top: 16px;
   right: 16px;
-  bottom: 102px;
   z-index: 8;
-  width: 214px;
+  width: 194px;
   background: var(--surface);
   border: 1px solid var(--hairline);
-  border-top: 2px solid var(--rail-bg);
-  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+  border-radius: var(--radius-md);
   box-shadow: var(--shadow-float);
   padding: 6px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 
 .headcam-card.is-active {
-  border-top-color: var(--orange-accent);
+  border-color: var(--orange-border);
 }
 
 .headcam-head {
@@ -1352,10 +1388,11 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 
 .headcam-frame {
   position: relative;
-  width: 200px;
-  height: 160px;
+  width: 180px;
+  height: 144px;
   background: var(--tof-bg);
   border: 1px solid var(--hairline-strong);
+  border-radius: 5px;
   overflow: hidden;
 }
 
@@ -1381,25 +1418,77 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   text-overflow: ellipsis;
 }
 
-/* ---- Scenarios & prompt chips ---- */
+/* ---- Compact scenario strip inside bottom voice bar (Gemini + VLA) ---- */
+.scene-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 6px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--hairline);
+  min-width: 0;
+}
+
 .scene-select {
-  width: 100%;
-  height: 31px;
+  height: 28px;
   border: 1px solid var(--hairline-strong);
   border-radius: var(--radius-sm);
-  background: var(--surface);
+  background: var(--surface-subtle);
   color: var(--ink-primary);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   padding: 0 8px;
   cursor: pointer;
+  flex-shrink: 0;
+}
+
+.scene-strip-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--hairline);
+  flex-shrink: 0;
+}
+
+.prompt-strip-chips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.prompt-strip-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.prompt-pill {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
+}
+
+.prompt-pill:hover {
+  background: var(--orange-tint);
+  border-color: var(--orange-border);
+  color: var(--orange-btn);
 }
 
 .prompt-chips {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  margin-top: 4px;
+  margin-top: 2px;
 }
 
 .prompt-chip {
@@ -1427,9 +1516,8 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 }
 
 .prompt-chip-tag {
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
+  font-size: 11px;
+  font-weight: 600;
   color: var(--ink-muted);
   flex-shrink: 0;
 }
@@ -1446,9 +1534,8 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 
 .scene-card {
   border: 1px solid var(--hairline);
-  border-top: 2px solid var(--hairline-strong);
-  border-radius: 0 0 var(--radius-md) var(--radius-md);
-  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  padding: 9px 10px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1457,8 +1544,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 
 .scene-card.is-active {
   border-color: var(--orange-border);
-  border-top-color: var(--orange-accent);
-  background: #fffcfa;
+  background: var(--orange-tint);
 }
 
 .scene-card-head {
@@ -1492,7 +1578,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 }
 
 .scene-swatch.is-box {
-  border-radius: 1px;
+  border-radius: 2px;
 }
 
 .scene-swatch.is-cylinder {
@@ -1502,9 +1588,30 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 }
 
 .scene-card-sub {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--ink-secondary);
   line-height: 1.35;
+}
+
+@media (max-width: 1140px) {
+  .top-bar {
+    padding: 0 12px;
+    gap: 10px;
+  }
+
+  .app-title {
+    font-size: 18px;
+  }
+
+  .seg-btn {
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+
+  .top-center .session-timer,
+  .top-center .topbar-sep {
+    display: none;
+  }
 }
 
 /* Responsive layout for narrow / mobile viewports */
@@ -1528,6 +1635,12 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   .stage-viewport {
     display: flex;
     flex-direction: column;
+  }
+
+  .stage-canvas-wrap {
+    display: flex;
+    flex-direction: column;
+    flex: none;
   }
 
   .stage-canvas, .stage-mjpeg {
@@ -1630,16 +1743,17 @@ button:focus-visible, input:focus-visible, select:focus-visible {
     margin: 8px 10px 12px;
   }
 
-  .pipeline-card {
-    position: static;
-    margin: 8px 10px 0;
-    min-width: 0;
-    max-width: none;
+  .pipeline-dock {
+    padding: 6px 10px;
   }
 
   .headcam-card {
     position: static;
     margin: 8px 10px 0;
+  }
+
+  .scene-strip {
+    flex-wrap: wrap;
   }
 
   .voice-controls {

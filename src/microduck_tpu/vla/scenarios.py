@@ -18,7 +18,6 @@ from typing import Any
 from microduck_tpu.vla.scene import (
     COLOR_PALETTE_RGBA,
     DEFAULT_HEAD_CAMERA_FOVY_DEG,
-    DEFAULT_WARP_SKYBOX_RGB,
     PropShape,
     PropSpec,
     configure_head_camera,
@@ -388,19 +387,10 @@ def prop_pool_spec_hook(
     if existing_hook is not None:
         existing_hook(spec)
 
+    # Fix head_camera intrinsics/extrinsics while preserving the default groundplane
+    # checkerboard, skybox, and headlight so /api/frame.mjpg keeps its original dark
+    # studio contrast (Qwen3-VL-2B grounds all curated props cleanly on the checkerboard).
     configure_head_camera(spec, fovy_deg=fovy_deg)
-    for tex in spec.textures:
-        if tex.name == "groundplane":
-            tex.rgb1 = [0.78, 0.80, 0.82]
-            tex.rgb2 = [0.72, 0.74, 0.77]
-        elif tex.type == mujoco.mjtTexture.mjTEXTURE_SKYBOX:
-            tex.rgb1 = list(DEFAULT_WARP_SKYBOX_RGB)
-            tex.rgb2 = list(DEFAULT_WARP_SKYBOX_RGB)
-    for mat in spec.materials:
-        if mat.name == "groundplane":
-            mat.reflectance = 0.0
-    spec.visual.headlight.diffuse = [0.68, 0.68, 0.68]
-    spec.visual.headlight.ambient = [0.36, 0.36, 0.36]
 
     shape_map: dict[PropShape, tuple[Any, list[float]]] = {
         "sphere": (mujoco.mjtGeom.mjGEOM_SPHERE, [0.035, 0.0, 0.0]),

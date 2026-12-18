@@ -76,6 +76,7 @@ from microduck_tpu.relay.sim_daemon import BamDuckBodyServer, DaemonTick, SimRob
 from microduck_tpu.vla.chunk_buffer import ActionChunkBuffer
 from microduck_tpu.vla.contract import (
     DEFAULT_APPROACH_HEAD_PITCH_RAD,
+    DEFAULT_DEADBAND_VX_MPS,
     DEFAULT_MAX_TOF_M,
     VlaActionChunk,
     VlaState,
@@ -91,7 +92,7 @@ from microduck_tpu.vla.scenarios import (
     resolve_prop_pool_ids,
     scenarios_payload,
 )
-from microduck_tpu.vla.scene import PropShape, SceneSpec, configure_warp_matched_cpu_model
+from microduck_tpu.vla.scene import PropShape
 
 logger = logging.getLogger(__name__)
 
@@ -769,7 +770,7 @@ def _describe_backend(name: str) -> dict[str, Any]:
 class _LazyMjpegRenderer:
     """Single-thread lazy EGL renderer for the optional ``/api/frame.mjpg`` fallback."""
 
-    def __init__(self, body: BamDuckBodyServer, *, width: int = 640, height: int = 480) -> None:
+    def __init__(self, body: BamDuckBodyServer, *, width: int = 960, height: int = 600) -> None:
         self._body = body
         self._width = width
         self._height = height
@@ -780,6 +781,7 @@ class _LazyMjpegRenderer:
         self._head_renderer: Any = None
         self._head_size: tuple[int, int] = (320, 256)
         self._cam_preset: str = "follow"
+        self._has_props: bool = False
         self._state_lock = threading.Lock()
         self._closed = False
 
@@ -787,6 +789,10 @@ class _LazyMjpegRenderer:
         if mode in ("follow", "front", "side"):
             with self._state_lock:
                 self._cam_preset = mode
+
+    def set_has_props(self, has_props: bool) -> None:
+        with self._state_lock:
+            self._has_props = bool(has_props)
 
     def _render_once(self) -> bytes:
         with self._state_lock:
@@ -817,6 +823,7 @@ class _LazyMjpegRenderer:
             if self._closed:
                 raise RuntimeError("MJPEG renderer is closed.")
             preset = self._cam_preset
+            has_props = self._has_props
         with self._body.lock:
             tx = float(self._body.data.qpos[0])
             ty = float(self._body.data.qpos[1])
@@ -830,6 +837,11 @@ class _LazyMjpegRenderer:
                 self._cam.elevation = -12.0
                 self._cam.azimuth = 90.0
                 self._cam.lookat[:] = [tx + 0.18, ty, 0.13]
+            elif has_props:
+                self._cam.distance = 2.15
+                self._cam.elevation = -24.0
+                self._cam.azimuth = 122.0
+                self._cam.lookat[:] = [tx + 0.60, ty, -0.04]
             else:
                 self._cam.distance = 0.92
                 self._cam.elevation = -22.0
@@ -1022,7 +1034,7 @@ class LiveSimController:
             "enable_obstacle_geom": True,
             "step_on_write": True,
             "seed": seed,
-            "offscreen_size": (640, 480) if need_egl else None,
+            "offscreen_size": (960, 600) if need_egl else None,
         }
         if self._vla_grounder is not None:
             body_kwargs["spec_hook"] = prop_pool_spec_hook
@@ -1032,9 +1044,6 @@ class LiveSimController:
         self._prop_pool_ids: dict[PropShape, tuple[int, ...]] = {}
         try:
             if self._vla_grounder is not None:
-                configure_warp_matched_cpu_model(
-                    self.body.model, SceneSpec(task="live", prompt="live", seed=0)
-                )
                 self._prop_pool_ids = resolve_prop_pool_ids(self.body.model)
             self.scene_meta, self.mesh_blobs, self.mesh_gz_blobs = build_scene_assets(self.body.model)
             self.client = DuckBodyClient(self.body.host, self.body.port, timeout_s=2.0)
@@ -1119,6 +1128,8 @@ class LiveSimController:
                         self.body.model, self.body.data, self._prop_pool_ids, init_sc.props
                     )
                 self._active_scenario_id = init_sc.id
+                if self._egl is not None:
+                    self._egl.set_has_props(bool(self._scene_props))
                 self._scene_props_seq += 1
                 self._head_cam_seq += 1
                 self._vla_overlay["head_cam_seq"] = self._head_cam_seq
@@ -1970,6 +1981,8 @@ class LiveSimController:
                 else:
                     self.daemon.disable()
             self._active_scenario_id = sc.id
+            if self._egl is not None:
+                self._egl.set_has_props(bool(self._scene_props))
             self._scene_props_seq += 1
             self._latest_head_cam_jpeg = None
             self._head_cam_seq += 1
@@ -2141,6 +2154,7 @@ class LiveSimController:
             close_confirm_hits=2,
         )
         missed_streak = 0
+        tof_stall_streak = 0
 
         for cycle in range(1, self._vla_max_cycles + 1):
             with self._lock:
@@ -2254,6 +2268,32 @@ class LiveSimController:
                     self._handle_session_closed(reason)
                     return
 
+                arrived_via_tof = False
+                if (
+                    not arrived
+                    and det is not None
+                    and dist is not None
+                    and dist <= stop_radius_m + 0.12
+                    and abs(bearing or 0.0) <= 0.35
+                    and vx > 0.0
+                ):
+                    tof_scale, tof_min_mm, _ = self.daemon.supervisor.tof_guard.forward_scale(
+                        require_fresh=True
+                    )
+                    if (
+                        tof_min_mm is not None
+                        and tof_scale < 1.0
+                        and (vx * tof_scale) < DEFAULT_DEADBAND_VX_MPS
+                    ):
+                        tof_stall_streak += 1
+                        if tof_stall_streak >= 3:
+                            arrived = True
+                            arrived_via_tof = True
+                    else:
+                        tof_stall_streak = 0
+                elif not arrived:
+                    tof_stall_streak = 0
+
                 self._vla_overlay = {
                     "status": "arrived" if arrived else ("tracking" if det is not None else "searching"),
                     "target": target,
@@ -2275,7 +2315,10 @@ class LiveSimController:
                     )
                     self.daemon.supervisor.submit_head_pose(0.0, 0.0, 0.0, 0.0)
                     self._vla_active = False
-                    dist_txt = f"{dist:.2f} m · arrived" if dist is not None else "at target"
+                    if arrived_via_tof:
+                        dist_txt = f"{dist:.2f} m · ToF hold" if dist is not None else "ToF hold"
+                    else:
+                        dist_txt = f"{dist:.2f} m · arrived" if dist is not None else "at target"
                     if follow_up_skill:
                         ok, sk_reason = self.daemon.supervisor.request_skill(
                             follow_up_skill, posture=self.daemon.last_posture
@@ -3036,7 +3079,7 @@ def create_app(
             raise web.HTTPNotFound()
         return web.Response(
             body=path.read_bytes(),
-            headers={"Content-Type": ctype, "Cache-Control": "no-cache"},
+            headers={"Content-Type": ctype, "Cache-Control": "no-store"},
         )
 
     async def handle_font(request: web.Request) -> web.Response:

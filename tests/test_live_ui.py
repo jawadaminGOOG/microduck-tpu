@@ -742,6 +742,9 @@ def test_session_timeout_wake_gate_and_mjpeg_security_headers(tmp_path: Path) ->
             async def render_jpeg(self) -> bytes:
                 return b"\xff\xd8\xff\xd9"
 
+            def set_has_props(self, has_props: bool) -> None:
+                self.has_props = bool(has_props)
+
             def close(self) -> None:
                 pass
 
@@ -1437,6 +1440,9 @@ def test_live_controller_vla_lifecycle_and_head_cam(tmp_path: Path) -> None:
                 render_calls[0] += 1
                 await asyncio.sleep(0.05)
                 return b"\xff\xd8\xff\xe0stub\xff\xd9"
+
+            def set_has_props(self, has_props: bool) -> None:
+                self.has_props = bool(has_props)
 
             def close(self) -> None:
                 pass

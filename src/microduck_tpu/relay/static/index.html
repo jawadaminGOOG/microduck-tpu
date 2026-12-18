@@ -100,6 +100,26 @@
 
     <!-- Central mineral-stone 3D stage -->
     <main class="stage-viewport" id="stage-viewport">
+      <!-- Docked flat command pipeline bar (hidden unless backend reports pipeline) -->
+      <section class="pipeline-dock is-hidden" id="pipeline-card" aria-label="Live command pipeline">
+        <div class="pipeline-head">
+          <div class="pipeline-head-left">
+            <span class="pipeline-level" id="pipeline-level">L1 · Local</span>
+            <span class="pipeline-caption" id="pipeline-caption">Matches phrases locally with zero cloud or vision calls.</span>
+          </div>
+          <div class="pipeline-head-right">
+            <span class="pipeline-note" id="pipeline-note" aria-live="polite"></span>
+            <button type="button" class="pipeline-toggle" id="btn-pipeline-toggle" aria-expanded="true" aria-controls="pipeline-track" aria-label="Toggle pipeline tracker" title="Collapse or expand pipeline tracker">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 10l4-4 4 4"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <ol class="pipeline-track" id="pipeline-track"></ol>
+      </section>
+
+      <div class="stage-canvas-wrap" id="stage-canvas-wrap">
       <canvas class="stage-canvas" id="stage-canvas" aria-label="Live 3D Microduck simulation"></canvas>
 
       <!-- Floating camera preset pill -->
@@ -151,40 +171,27 @@
       <!-- Dynamic 3D projection callout for live obstacle clearance -->
       <div class="stage-dist-tag is-hidden" id="stage-dist-tag">224 mm</div>
 
-      <!-- Real backend-driven command pipeline tracker -->
-      <section class="pipeline-card" id="pipeline-card" aria-label="Live command pipeline">
-        <div class="pipeline-head">
-          <div class="pipeline-head-left">
-            <span class="pipeline-level" id="pipeline-level">L1 · Local</span>
-            <span class="pipeline-caption" id="pipeline-caption">Matches phrases locally with zero cloud or vision calls.</span>
-          </div>
-          <div class="pipeline-head-right">
-            <span class="pipeline-note" id="pipeline-note" aria-live="polite"></span>
-            <button type="button" class="pipeline-toggle" id="btn-pipeline-toggle" aria-expanded="true" aria-controls="pipeline-track" aria-label="Toggle pipeline tracker" title="Collapse or expand pipeline tracker">
-              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M4 10l4-4 4 4"/>
-              </svg>
-            </button>
-          </div>
-        </div>
-        <ol class="pipeline-track" id="pipeline-track"></ol>
-      </section>
-
-      <!-- Head-camera PiP (shown in Gemini + VLA mode with live bbox_2d overlay) -->
+      <!-- Head-camera PiP (top-right empty cyclorama in Gemini + VLA mode) -->
       <aside class="headcam-card is-hidden" id="headcam-card" aria-label="Microduck head camera view">
         <div class="headcam-head">
           <span class="headcam-title">Head camera</span>
-          <span class="headcam-meta" id="headcam-meta">standby</span>
+          <span class="headcam-meta" id="headcam-meta">idle</span>
         </div>
         <div class="headcam-frame">
-          <img id="headcam-img" class="headcam-img" alt="Microduck onboard head camera feed" width="200" height="160">
-          <canvas id="headcam-overlay" class="headcam-overlay" width="200" height="160" aria-hidden="true"></canvas>
+          <img id="headcam-img" class="headcam-img" alt="Microduck onboard head camera feed" width="180" height="144">
+          <canvas id="headcam-overlay" class="headcam-overlay" width="180" height="144" aria-hidden="true"></canvas>
         </div>
         <div class="headcam-foot" id="headcam-foot">Ready for visual target</div>
       </aside>
 
       <!-- Floating bottom white voice & command bar -->
       <section class="voice-bar" aria-label="Voice and text command bar">
+        <div class="scene-strip is-hidden" id="stage-scene-sec" aria-label="Scenario prompts">
+          <label class="sr-only" for="stage-scene-select">Select demo scenario</label>
+          <select id="stage-scene-select" class="scene-select"></select>
+          <span class="scene-strip-sep" aria-hidden="true"></span>
+          <div class="prompt-strip-chips" id="stage-prompt-chips"></div>
+        </div>
         <div class="voice-controls">
           <button type="button" class="btn-ptt" id="btn-ptt">
             <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -219,6 +226,7 @@
         </div>
         <div class="last-caption" id="last-caption" aria-live="polite">Last: Ready — press Push to Talk or type a command</div>
       </section>
+      </div>
     </main>
 
     <!-- Docked white right drawer -->
@@ -230,16 +238,6 @@
 
       <!-- STAGE PANEL (default 1:1 overview) -->
       <div class="drawer-panel" id="panel-stage">
-        <section class="drawer-sec is-hidden" id="stage-scene-sec">
-          <div class="sec-head">
-            <h3 class="sec-title">Scene</h3>
-            <span class="sec-meta" id="stage-scene-meta">VLA</span>
-          </div>
-          <label class="sr-only" for="stage-scene-select">Select demo scenario</label>
-          <select id="stage-scene-select" class="scene-select"></select>
-          <div class="prompt-chips" id="stage-prompt-chips"></div>
-        </section>
-
         <section class="drawer-sec">
           <div class="sec-head">
             <h3 class="sec-title">8×8 ToF</h3>
