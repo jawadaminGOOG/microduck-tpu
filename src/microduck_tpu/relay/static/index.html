@@ -62,6 +62,15 @@
           </svg>
           <span>Audit</span>
         </button>
+        <button type="button" class="rail-btn is-hidden" data-tab="admin" aria-pressed="false" id="rail-btn-admin">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 19h16"/>
+            <rect x="6" y="11" width="3" height="8" rx="0.5"/>
+            <rect x="10.5" y="6" width="3" height="13" rx="0.5"/>
+            <rect x="15" y="9" width="3" height="10" rx="0.5"/>
+          </svg>
+          <span>Admin</span>
+        </button>
       </nav>
       <button type="button" class="rail-btn rail-settings" data-tab="settings" aria-pressed="false" title="Audio & renderer settings" aria-label="Settings">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -357,6 +366,155 @@
         </section>
       </div>
     </aside>
+
+    <!-- Admin-only full-width usage & telemetry view (shown only when me.is_admin === true) -->
+    <section class="admin-view is-hidden" id="admin-view" aria-label="Admin usage telemetry">
+      <div class="admin-inner">
+        <header class="admin-head">
+          <div>
+            <h2 class="admin-title">Admin &amp; telemetry</h2>
+            <p class="admin-lede">Who is opening Microduck Live and what commands, VLA runs, and demo scenarios they launch.</p>
+          </div>
+          <div class="admin-head-right">
+            <span class="admin-badge" id="admin-online-pill">0 online</span>
+            <span class="admin-badge admin-badge-muted" id="admin-store-pill">Storage</span>
+            <div class="segmented" role="group" aria-label="Admin section">
+              <button type="button" class="seg-btn is-active" data-admin-sec="usage" aria-pressed="true" id="btn-admin-sec-usage">Usage &amp; users</button>
+              <button type="button" class="seg-btn" data-admin-sec="activity" aria-pressed="false" id="btn-admin-sec-activity">Commands &amp; demos</button>
+            </div>
+          </div>
+        </header>
+
+        <div class="admin-controls">
+          <div class="segmented" role="group" aria-label="Time window">
+            <button type="button" class="seg-btn" data-admin-days="7" aria-pressed="false">7d</button>
+            <button type="button" class="seg-btn is-active" data-admin-days="30" aria-pressed="true">30d</button>
+            <button type="button" class="seg-btn" data-admin-days="90" aria-pressed="false">90d</button>
+          </div>
+          <label class="admin-toggle">
+            <input type="checkbox" id="admin-exclude-self">
+            <span id="admin-exclude-label">Hide my own activity</span>
+          </label>
+          <button type="button" class="btn-outline admin-refresh-btn" id="btn-admin-refresh">Refresh</button>
+          <span class="admin-status-note" id="admin-status-note" aria-live="polite"></span>
+        </div>
+
+        <div class="admin-error is-hidden" id="admin-error" role="alert"></div>
+
+        <div class="admin-section" id="admin-sec-usage">
+          <div class="admin-kpis" id="admin-kpis" aria-label="Usage summary"></div>
+
+          <section class="admin-card">
+            <div class="admin-card-head">
+              <h3>Users &amp; frequency</h3>
+              <div class="admin-card-tools">
+                <input type="search" class="admin-search" id="admin-user-filter" placeholder="Filter by user or command…" aria-label="Filter users">
+                <span class="admin-count" id="admin-user-count">0 users</span>
+              </div>
+            </div>
+            <div class="admin-table-wrap">
+              <table class="admin-table">
+                <thead>
+                  <tr>
+                    <th>User</th>
+                    <th>Active days</th>
+                    <th>Last active</th>
+                    <th class="num">Visits</th>
+                    <th class="num">Commands</th>
+                    <th class="num">VLA</th>
+                    <th class="num">Demos</th>
+                    <th>Recent commands &amp; demos</th>
+                  </tr>
+                </thead>
+                <tbody id="admin-users-body"></tbody>
+              </table>
+            </div>
+            <p class="admin-empty is-hidden" id="admin-users-empty">No user activity recorded in this window.</p>
+          </section>
+
+          <section class="admin-card" id="admin-daily-card">
+            <div class="admin-card-head">
+              <h3>Daily activity (UTC)</h3>
+            </div>
+            <div class="admin-table-wrap">
+              <table class="admin-table">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th class="num">Unique users</th>
+                    <th class="num">Visits</th>
+                    <th class="num">Commands</th>
+                    <th class="num">VLA</th>
+                    <th class="num">Demos</th>
+                    <th class="num">Skills</th>
+                    <th class="num">Total</th>
+                  </tr>
+                </thead>
+                <tbody id="admin-daily-body"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+
+        <div class="admin-section is-hidden" id="admin-sec-activity">
+          <div class="admin-controls admin-controls-sub">
+            <div class="segmented" role="group" aria-label="Event type" id="admin-kind-group">
+              <button type="button" class="seg-btn is-active" data-admin-kind="all" aria-pressed="true">All</button>
+              <button type="button" class="seg-btn" data-admin-kind="command" aria-pressed="false">Commands</button>
+              <button type="button" class="seg-btn" data-admin-kind="vla" aria-pressed="false">VLA</button>
+              <button type="button" class="seg-btn" data-admin-kind="scenario" aria-pressed="false">Demos</button>
+              <button type="button" class="seg-btn" data-admin-kind="skill" aria-pressed="false">Skills</button>
+              <button type="button" class="seg-btn" data-admin-kind="safety" aria-pressed="false">Safety</button>
+              <button type="button" class="seg-btn" data-admin-kind="visit" aria-pressed="false">Visits</button>
+            </div>
+            <input type="search" class="admin-search" id="admin-event-filter" placeholder="Filter by user, command, or target…" aria-label="Filter events">
+            <button type="button" class="admin-link-btn is-hidden" id="btn-admin-clear-filter">Clear filter</button>
+            <span class="admin-count" id="admin-event-count">0 events</span>
+          </div>
+
+          <section class="admin-card" id="admin-top-card">
+            <div class="admin-card-head">
+              <h3>Top commands &amp; demos</h3>
+            </div>
+            <div class="admin-table-wrap">
+              <table class="admin-table">
+                <thead>
+                  <tr>
+                    <th>Command / demo / target</th>
+                    <th>Type</th>
+                    <th class="num">Runs</th>
+                    <th class="num">Unique users</th>
+                    <th>Last run</th>
+                  </tr>
+                </thead>
+                <tbody id="admin-top-body"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="admin-card">
+            <div class="admin-card-head">
+              <h3>Recent activity</h3>
+            </div>
+            <div class="admin-table-wrap">
+              <table class="admin-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>User</th>
+                    <th>Type</th>
+                    <th>Details</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody id="admin-events-body"></tbody>
+              </table>
+            </div>
+            <p class="admin-empty is-hidden" id="admin-events-empty">No matching events in this window.</p>
+          </section>
+        </div>
+      </div>
+    </section>
   </div>
 
   <script type="module" nonce="__CSP_NONCE__" src="/static/app.js"></script>

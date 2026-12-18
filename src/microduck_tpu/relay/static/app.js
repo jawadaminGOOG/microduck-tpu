@@ -14,6 +14,35 @@ const ui = {
     settings: $('panel-settings'),
   },
   railBtnScenes: $('rail-btn-scenes'),
+  railBtnAdmin: $('rail-btn-admin'),
+  rightDrawer: document.querySelector('.right-drawer'),
+  adminView: $('admin-view'),
+  adminOnlinePill: $('admin-online-pill'),
+  adminStorePill: $('admin-store-pill'),
+  adminSecBtns: Array.from(document.querySelectorAll('[data-admin-sec]')),
+  adminDayBtns: Array.from(document.querySelectorAll('[data-admin-days]')),
+  adminKindBtns: Array.from(document.querySelectorAll('[data-admin-kind]')),
+  adminExcludeSelf: $('admin-exclude-self'),
+  adminExcludeLabel: $('admin-exclude-label'),
+  btnAdminRefresh: $('btn-admin-refresh'),
+  adminStatusNote: $('admin-status-note'),
+  adminError: $('admin-error'),
+  adminSecUsage: $('admin-sec-usage'),
+  adminSecActivity: $('admin-sec-activity'),
+  adminKpis: $('admin-kpis'),
+  adminUserFilter: $('admin-user-filter'),
+  adminUserCount: $('admin-user-count'),
+  adminUsersBody: $('admin-users-body'),
+  adminUsersEmpty: $('admin-users-empty'),
+  adminDailyCard: $('admin-daily-card'),
+  adminDailyBody: $('admin-daily-body'),
+  adminEventFilter: $('admin-event-filter'),
+  btnAdminClearFilter: $('btn-admin-clear-filter'),
+  adminEventCount: $('admin-event-count'),
+  adminTopCard: $('admin-top-card'),
+  adminTopBody: $('admin-top-body'),
+  adminEventsBody: $('admin-events-body'),
+  adminEventsEmpty: $('admin-events-empty'),
   drawerTitle: $('drawer-title'),
   drawerSubtitle: $('drawer-subtitle'),
   btnBackendLocal: $('btn-backend-local'),
@@ -128,6 +157,17 @@ const appState = {
   lastPipeline: null,
   pipelineCollapsed: false,
   pendingPromptAfterScenario: null,
+  me: { email: null, is_admin: false },
+  admin: {
+    section: 'usage',
+    days: 30,
+    excludeSelf: false,
+    kind: 'all',
+    userFilter: '',
+    eventFilter: '',
+    data: null,
+    loading: false,
+  },
 };
 
 function clearPendingPrompt() {
@@ -1694,6 +1734,9 @@ function connectWs() {
     if (appState.rendererMode === 'mjpeg' && appState.cameraMode !== 'orbit') {
       sendWs({ op: 'set_camera', mode: appState.cameraMode });
     }
+    if (appState.activeTab === 'admin' && appState.me.is_admin) {
+      loadAdminTelemetry();
+    }
     if (appState.heartbeatTimer) clearInterval(appState.heartbeatTimer);
     appState.heartbeatTimer = window.setInterval(() => {
       sendWs({ op: 'heartbeat' });
@@ -1791,10 +1834,321 @@ function connectWs() {
   };
 }
 
+// ---- Admin & telemetry view (/admin, admin-only) ----
+
+function fmtRelative(iso) {
+  if (!iso) return '—';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '—';
+  const diff = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (diff < 60) return `${diff}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+function fmtUtcShort(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+}
+
+function adminKindLabel(kind) {
+  const map = {
+    command: 'Command',
+    vla: 'VLA',
+    scenario: 'Demo',
+    skill: 'Skill',
+    backend: 'Level',
+    safety: 'Safety',
+    visit: 'Visit',
+  };
+  return map[kind] || kind || 'Event';
+}
+
+function makeTd(text, className, title) {
+  const td = document.createElement('td');
+  if (className) td.className = className;
+  if (title) td.title = title;
+  td.textContent = text;
+  return td;
+}
+
+function renderAdmin() {
+  const data = appState.admin.data;
+  const st = appState.admin;
+  ui.adminSecUsage.classList.toggle('is-hidden', st.section !== 'usage');
+  ui.adminSecActivity.classList.toggle('is-hidden', st.section !== 'activity');
+  for (const b of ui.adminSecBtns) {
+    const active = b.dataset.adminSec === st.section;
+    b.classList.toggle('is-active', active);
+    b.setAttribute('aria-pressed', String(active));
+  }
+  for (const b of ui.adminDayBtns) {
+    const active = Number(b.dataset.adminDays) === st.days;
+    b.classList.toggle('is-active', active);
+    b.setAttribute('aria-pressed', String(active));
+  }
+  for (const b of ui.adminKindBtns) {
+    const active = b.dataset.adminKind === st.kind;
+    b.classList.toggle('is-active', active);
+    b.setAttribute('aria-pressed', String(active));
+  }
+  if (!data) return;
+
+  const totals = data.totals || {};
+  const online = Array.isArray(data.live_users) ? data.live_users : [];
+  const onlineCount = totals.online_now || 0;
+  ui.adminOnlinePill.textContent = `${onlineCount} online`;
+  ui.adminOnlinePill.classList.toggle('admin-badge-muted', onlineCount === 0);
+  ui.adminOnlinePill.title = online.length
+    ? online.map((u) => `${u.user} (${u.connections})`).join('\n')
+    : 'No active WebSocket clients';
+  const storeName = data.store === 'gcs' ? `GCS · ${data.retention_days || 90}d` : `${data.store || 'memory'}`;
+  ui.adminStorePill.textContent = storeName;
+
+  const secUsageBtn = $('btn-admin-sec-usage');
+  const secActBtn = $('btn-admin-sec-activity');
+  if (secUsageBtn) secUsageBtn.textContent = `Usage & users (${totals.unique_users || 0})`;
+  const actTotal = (totals.commands || 0) + (totals.vla_runs || 0) + (totals.scenarios || 0) + (totals.skills || 0);
+  if (secActBtn) secActBtn.textContent = `Commands & demos (${actTotal})`;
+
+  // KPI cards
+  const vlaRate = totals.vla_runs > 0
+    ? `${Math.round((100 * (totals.vla_arrived || 0)) / totals.vla_runs)}% arrived`
+    : 'no runs yet';
+  const vlaLat = typeof totals.vla_median_ms === 'number' ? ` · ${totals.vla_median_ms} ms med` : '';
+    const nSc = totals.scenarios || 0;
+    const nSk = totals.skills || 0;
+    const scLbl = nSc === 1 ? 'scene' : 'scenes';
+    const skLbl = nSk === 1 ? 'skill' : 'skills';
+    const kpis = [
+    [`Unique users (${data.days}d)`, String(totals.unique_users || 0), `${totals.active_24h || 0} in 24h · ${totals.active_7d || 0} in 7d`],
+    ['Visits / logins', String(totals.visits || 0), `${totals.total_events || 0} total logged events`],
+    ['Commands', String(totals.commands || 0), `L1 ${totals.commands_l1 || 0} · L2 ${totals.commands_l2 || 0} · L3 ${totals.commands_l3 || 0}`],
+    ['VLA approaches', String(totals.vla_runs || 0), `${vlaRate}${vlaLat}`],
+    ['Demos & skills', String(nSc + nSk), `${nSc} ${scLbl} · ${nSk} ${skLbl} · ${totals.estops || 0} E-STOP`],
+  ];
+  ui.adminKpis.replaceChildren();
+  for (const [label, val, sub] of kpis) {
+    const card = document.createElement('div');
+    card.className = 'admin-kpi';
+    const l = document.createElement('span');
+    l.className = 'admin-kpi-label';
+    l.textContent = label;
+    const v = document.createElement('strong');
+    v.className = 'admin-kpi-val';
+    v.textContent = val;
+    const s = document.createElement('span');
+    s.className = 'admin-kpi-sub';
+    s.textContent = sub;
+    card.append(l, v, s);
+    ui.adminKpis.appendChild(card);
+  }
+
+  // Users table
+  const uq = st.userFilter.trim().toLowerCase();
+  const users = (data.users || []).filter((u) => {
+    if (!uq) return true;
+    const hay = `${u.user} ${(u.recent_actions || []).join(' ')}`.toLowerCase();
+    return hay.includes(uq);
+  });
+  ui.adminUserCount.textContent = `${users.length} ${users.length === 1 ? 'user' : 'users'}`;
+  ui.adminUsersBody.replaceChildren();
+  ui.adminUsersEmpty.classList.toggle('is-hidden', users.length > 0);
+  for (const u of users) {
+    const tr = document.createElement('tr');
+    tr.className = 'is-clickable';
+    tr.title = `View activity from ${u.user}`;
+    tr.addEventListener('click', () => {
+      st.kind = 'all';
+      st.eventFilter = u.user;
+      st.section = 'activity';
+      if (ui.adminEventFilter) ui.adminEventFilter.value = u.user;
+      renderAdmin();
+    });
+    const tdUser = document.createElement('td');
+    tdUser.className = 'admin-mono';
+    if (u.online) {
+      const dot = document.createElement('span');
+      dot.className = 'admin-online-dot';
+      dot.title = 'Currently connected';
+      tdUser.appendChild(dot);
+    }
+    tdUser.appendChild(document.createTextNode(u.user));
+    tr.append(
+      tdUser,
+      makeTd(`${u.active_days} ${u.active_days === 1 ? 'day' : 'days'}`, 'admin-muted'),
+      makeTd(fmtRelative(u.last_seen), 'admin-muted', fmtUtcShort(u.last_seen)),
+      makeTd(String(u.visits || 0), 'num'),
+      makeTd(String(u.commands || 0), 'num'),
+      makeTd(String(u.vla_runs || 0), 'num'),
+      makeTd(String(u.scenarios || 0), 'num'),
+    );
+    const tdAct = document.createElement('td');
+    const acts = u.recent_actions || [];
+    if (acts.length) {
+      const wrap = document.createElement('div');
+      wrap.className = 'admin-pills';
+      for (const a of acts.slice(0, 3)) {
+        const pill = document.createElement('span');
+        pill.className = 'admin-pill';
+        pill.textContent = a;
+        pill.title = a;
+        wrap.appendChild(pill);
+      }
+      tdAct.appendChild(wrap);
+    } else {
+      tdAct.className = 'admin-muted';
+      tdAct.textContent = '—';
+    }
+    tr.appendChild(tdAct);
+    ui.adminUsersBody.appendChild(tr);
+  }
+
+  // Daily table
+  const daily = data.daily || [];
+  ui.adminDailyCard.classList.toggle('is-hidden', daily.length === 0);
+  ui.adminDailyBody.replaceChildren();
+  for (const d of daily) {
+    const tr = document.createElement('tr');
+    tr.append(
+      makeTd(d.date, 'admin-mono'),
+      makeTd(String(d.unique_users || 0), 'num'),
+      makeTd(String(d.visits || 0), 'num'),
+      makeTd(String(d.commands || 0), 'num'),
+      makeTd(String(d.vla_runs || 0), 'num'),
+      makeTd(String(d.scenarios || 0), 'num'),
+      makeTd(String(d.skills || 0), 'num'),
+      makeTd(String(d.events || 0), 'num admin-muted'),
+    );
+    ui.adminDailyBody.appendChild(tr);
+  }
+
+  // Activity stream & top actions
+  const eq = st.eventFilter.trim().toLowerCase();
+  ui.btnAdminClearFilter.classList.toggle('is-hidden', !eq);
+  const events = (data.recent_events || []).filter((e) => {
+    if (st.kind !== 'all' && e.kind !== st.kind) return false;
+    if (!eq) return true;
+    const hay = `${e.user} ${e.text} ${JSON.stringify(e.meta || {})}`.toLowerCase();
+    return hay.includes(eq);
+  });
+  ui.adminEventCount.textContent = `${events.length} ${events.length === 1 ? 'event' : 'events'}`;
+
+  const top = (data.top_actions || []).filter((t) => {
+    if (st.kind !== 'all' && t.kind !== st.kind) return false;
+    if (!eq) return true;
+    return String(t.text || '').toLowerCase().includes(eq);
+  });
+  ui.adminTopCard.classList.toggle('is-hidden', top.length === 0);
+  ui.adminTopBody.replaceChildren();
+  for (const t of top) {
+    const tr = document.createElement('tr');
+    const tdKind = document.createElement('td');
+    const badge = document.createElement('span');
+    badge.className = `admin-kind k-${t.kind}`;
+    badge.textContent = adminKindLabel(t.kind);
+    tdKind.appendChild(badge);
+    tr.append(
+      makeTd(t.text, ''),
+      tdKind,
+      makeTd(String(t.count || 0), 'num'),
+      makeTd(String(t.unique_users || 0), 'num'),
+      makeTd(fmtRelative(t.last_at), 'admin-muted', fmtUtcShort(t.last_at)),
+    );
+    ui.adminTopBody.appendChild(tr);
+  }
+
+  ui.adminEventsBody.replaceChildren();
+  ui.adminEventsEmpty.classList.toggle('is-hidden', events.length > 0);
+  for (const e of events) {
+    const tr = document.createElement('tr');
+    const tdKind = document.createElement('td');
+    const badge = document.createElement('span');
+    badge.className = `admin-kind k-${e.kind}`;
+    badge.textContent = adminKindLabel(e.kind);
+    tdKind.appendChild(badge);
+
+    const tdDet = document.createElement('td');
+    const txt = document.createElement('div');
+    txt.textContent = e.text || '—';
+    tdDet.appendChild(txt);
+    const meta = e.meta || {};
+    const chips = [];
+    if (meta.backend) chips.push(meta.backend === 'gemini_vla' ? 'L3' : meta.backend === 'gemini_genai' ? 'L2' : 'L1');
+    if (meta.scenario) chips.push(meta.scenario);
+    if (meta.outcome) chips.push(meta.outcome);
+    if (typeof meta.cycles === 'number' && meta.cycles > 0) chips.push(`${meta.cycles}c`);
+    if (typeof meta.median_vlm_ms === 'number') chips.push(`${meta.median_vlm_ms} ms`);
+    if (typeof meta.latency_ms === 'number') chips.push(`${Math.round(meta.latency_ms)} ms`);
+    if (meta.follow_up_skill) chips.push(`→ ${meta.follow_up_skill}`);
+    if (Array.isArray(meta.tools) && meta.tools.length) chips.push(meta.tools.join(', '));
+    if (chips.length) {
+      const mr = document.createElement('div');
+      mr.className = 'admin-meta-row';
+      for (const c of chips) {
+        const sp = document.createElement('span');
+        sp.className = 'admin-pill';
+        sp.textContent = c;
+        mr.appendChild(sp);
+      }
+      tdDet.appendChild(mr);
+    }
+
+    const okVal = meta.ok;
+    const statusTxt = okVal === false || meta.outcome === 'error' || meta.outcome === 'timeout' || meta.action === 'estop'
+      ? (meta.outcome || meta.action || 'blocked')
+      : (meta.outcome || 'ok');
+    tr.append(
+      makeTd(fmtRelative(e.at), 'admin-muted', fmtUtcShort(e.at)),
+      makeTd(e.user || 'anonymous', 'admin-mono'),
+      tdKind,
+      tdDet,
+      makeTd(statusTxt, 'admin-muted'),
+    );
+    ui.adminEventsBody.appendChild(tr);
+  }
+}
+
+async function loadAdminTelemetry() {
+  if (!appState.me.is_admin || appState.admin.loading) return;
+  appState.admin.loading = true;
+  ui.btnAdminRefresh.disabled = true;
+  ui.adminStatusNote.textContent = 'Loading…';
+  ui.adminError.classList.add('is-hidden');
+  try {
+    const qs = new URLSearchParams({
+      days: String(appState.admin.days),
+      exclude_self: appState.admin.excludeSelf ? 'true' : 'false',
+    });
+    const resp = await fetch(`/api/admin/telemetry?${qs.toString()}`);
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    appState.admin.data = await resp.json();
+    ui.adminStatusNote.textContent = `Updated ${new Date().toLocaleTimeString()}`;
+    renderAdmin();
+  } catch (err) {
+    ui.adminError.textContent = `Failed to load telemetry (${err.message}).`;
+    ui.adminError.classList.remove('is-hidden');
+    ui.adminStatusNote.textContent = '';
+  } finally {
+    appState.admin.loading = false;
+    ui.btnAdminRefresh.disabled = false;
+  }
+}
+
 // ---- Wire DOM controls ----
 
-function switchTab(tab) {
+function switchTab(tab, { pushHistory = true } = {}) {
+  if (tab === 'admin' && !appState.me.is_admin) {
+    tab = 'stage';
+  }
+  const prevTab = appState.activeTab;
   appState.activeTab = tab;
+  const isAdminTab = tab === 'admin';
   const titles = {
     stage: 'Telemetry & Control',
     scenes: 'Demo Scenarios',
@@ -1802,6 +2156,7 @@ function switchTab(tab) {
     safety: 'Safety Supervisor',
     audit: 'Audit Log',
     settings: 'Console Settings',
+    admin: 'Admin & Telemetry',
   };
   ui.drawerTitle.textContent = titles[tab] || 'Telemetry & Control';
   for (const btn of ui.railBtns) {
@@ -1812,12 +2167,78 @@ function switchTab(tab) {
   for (const [k, el] of Object.entries(ui.panels)) {
     el.classList.toggle('is-hidden', k !== tab);
   }
+  if (ui.adminView) {
+    ui.adminView.classList.toggle('is-hidden', !isAdminTab);
+    ui.stageViewport.classList.toggle('is-hidden', isAdminTab);
+    if (ui.rightDrawer) ui.rightDrawer.classList.toggle('is-hidden', isAdminTab);
+  }
+  if (pushHistory && window.history?.pushState) {
+    const targetPath = isAdminTab ? '/admin' : '/';
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({ tab }, '', targetPath);
+    }
+  }
+  if (isAdminTab) {
+    loadAdminTelemetry();
+  } else if (prevTab === 'admin' && stage3d) {
+    requestAnimationFrame(() => stage3d.resize());
+  }
 }
 
 function bindEvents() {
   for (const btn of ui.railBtns) {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   }
+  for (const btn of ui.adminSecBtns) {
+    btn.addEventListener('click', () => {
+      appState.admin.section = btn.dataset.adminSec;
+      renderAdmin();
+    });
+  }
+  for (const btn of ui.adminDayBtns) {
+    btn.addEventListener('click', () => {
+      appState.admin.days = Number(btn.dataset.adminDays) || 30;
+      loadAdminTelemetry();
+    });
+  }
+  for (const btn of ui.adminKindBtns) {
+    btn.addEventListener('click', () => {
+      appState.admin.kind = btn.dataset.adminKind || 'all';
+      renderAdmin();
+    });
+  }
+  if (ui.adminExcludeSelf) {
+    ui.adminExcludeSelf.addEventListener('change', () => {
+      appState.admin.excludeSelf = Boolean(ui.adminExcludeSelf.checked);
+      loadAdminTelemetry();
+    });
+  }
+  if (ui.btnAdminRefresh) {
+    ui.btnAdminRefresh.addEventListener('click', () => loadAdminTelemetry());
+  }
+  if (ui.adminUserFilter) {
+    ui.adminUserFilter.addEventListener('input', () => {
+      appState.admin.userFilter = ui.adminUserFilter.value;
+      renderAdmin();
+    });
+  }
+  if (ui.adminEventFilter) {
+    ui.adminEventFilter.addEventListener('input', () => {
+      appState.admin.eventFilter = ui.adminEventFilter.value;
+      renderAdmin();
+    });
+  }
+  if (ui.btnAdminClearFilter) {
+    ui.btnAdminClearFilter.addEventListener('click', () => {
+      appState.admin.eventFilter = '';
+      if (ui.adminEventFilter) ui.adminEventFilter.value = '';
+      renderAdmin();
+    });
+  }
+  window.addEventListener('popstate', () => {
+    const isAdminPath = window.location.pathname === '/admin' || window.location.pathname === '/admin/';
+    switchTab(isAdminPath && appState.me.is_admin ? 'admin' : 'stage', { pushHistory: false });
+  });
 
   ui.btnBackendLocal.addEventListener('click', () => {
     clearPendingPrompt();
@@ -1988,6 +2409,15 @@ async function boot() {
   appState.scenarios = Array.isArray(data.config.scenarios) ? data.config.scenarios : [];
   appState.activeScenario = data.config.active_scenario || null;
   appState.sceneProps = Array.isArray(data.config.scene_props) ? data.config.scene_props : [];
+  if (data.me && typeof data.me === 'object') {
+    appState.me = { email: data.me.email || null, is_admin: Boolean(data.me.is_admin) };
+  }
+  if (ui.railBtnAdmin) {
+    ui.railBtnAdmin.classList.toggle('is-hidden', !appState.me.is_admin);
+  }
+  if (ui.adminExcludeLabel && appState.me.email) {
+    ui.adminExcludeLabel.textContent = `Hide my own activity (${appState.me.email})`;
+  }
 
   ui.drawerSubtitle.textContent = data.config.robot_label || 'Microduck-01';
   if (!data.config.mjpeg_available) {
@@ -2011,6 +2441,10 @@ async function boot() {
     stage3d.applyCameraPreset('follow', true);
   }
   connectWs();
+  const isAdminPath = window.location.pathname === '/admin' || window.location.pathname === '/admin/';
+  if (isAdminPath && appState.me.is_admin) {
+    switchTab('admin', { pushHistory: false });
+  }
 }
 
 boot().catch((err) => {

@@ -26,7 +26,7 @@ One `Microduck Live` process owns **one** MuJoCo robot stage. Pick the isolation
 | :--- | :--- | :--- | :--- |
 | **Shared stage (1 GKE replica)** | One presenter sharing a screen, or teammates taking turns | `deploy/gke/live_ui.template.yaml` with `replicas: 1` | Lowest — 1 CPU pod + 1 TPU v6e |
 | **Per-presenter GKE pods** | 2–5 presenters with separate URLs (`alice.demo...`, `bob.demo...`) | One `Deployment` + `Service` + `HTTPRoute` rule per presenter, all pointing at the same `microduck-vla-serve` `ClusterIP` | Linear in CPU pods; 1 shared TPU v6e |
-| **Per-visitor Cloud Run** | Self-serve team sandbox with zero crosstalk and scale-to-zero | Deploy `Dockerfile.live-ui` to Cloud Run with `--port=8765 --concurrency=1 --session-affinity --min-instances=0`, GCS FUSE volume mount for `/assets`, and **Direct VPC egress** pointed at an internal `LoadBalancer` (ILB) Service fronting `microduck-vla-serve` (Direct VPC egress cannot route directly to GKE `ClusterIP` or `.svc.cluster.local` DNS) | CPU scales to zero when idle; 1 shared TPU v6e (or scale-to-zero with HPA/KEDA) |
+| **Shared stage (Cloud Run)** | Scale-to-zero HTTPS demo behind native Cloud Run IAP | Deploy `Dockerfile.live-ui` to Cloud Run (gen2) with `--port=8765 --concurrency=80 --max-instances=1 --min-instances=0 --no-cpu-throttling --session-affinity --timeout=3600`, read-only GCS FUSE volume mount at `/assets`, and **Direct VPC egress** (`--vpc-egress=private-ranges-only`) pointed at an internal `LoadBalancer` (ILB) Service fronting `microduck-vla-serve` (Direct VPC egress cannot route to GKE `ClusterIP` or `.svc.cluster.local` DNS). Do **not** set `--concurrency=1`: a single browser tab holds `/ws` open alongside concurrent `/api/head_cam.jpg`, `/api/frame.mjpg`, and `/api/mesh/*.bin` requests, which would otherwise spill onto separate instances. Deploy one service per presenter if independent stages are needed. | CPU scales to zero when idle; 1 shared TPU v6e |
 
 ## Quickstart (GKE Gateway + IAP)
 
@@ -35,6 +35,7 @@ One `Microduck Live` process owns **one** MuJoCo robot stage. Pick the isolation
    - `/assets/skill_bank/` (approved `schema_version: 2` skill directories)
    - `/assets/mjcf/` (output of `python3 scripts/fetch_assets.py`)
    - `/assets/threejs/` (Three.js `0.170.0` `three.module.min.js` and `OrbitControls.js`)
+   - `/assets/fonts/` (`cabin-latin-var.woff2`, passed via `--fonts-dir /assets/fonts`)
    - Keep upstream MJCF/STL meshes (CC BY-NC-SA 4.0) out of public container images and git.
 
 2. **Build and push the UI image** to your private Artifact Registry:
@@ -67,3 +68,5 @@ One `Microduck Live` process owns **one** MuJoCo robot stage. Pick the isolation
 - **Keep `timeoutSec: 3600` on the backend policy** so WebSocket pose streams stay open during long demos without premature load-balancer resets (the default 30 s timeout drops live sessions).
 - **Scale the TPU down between demo days:** `kubectl -n "${NAMESPACE}" scale deploy/microduck-vla-serve --replicas=0` (with GKE node-pool autoscaling `min=0`) eliminates idle TPU cost; scale back to `1` ~5 minutes before a session.
 - **Same safety invariants hold in shared hosting:** the 0.35 s velocity watchdog, 8×8 ToF guard, fail-closed REC LED, and local E-STOP remain enforced inside the UI pod's `SafetySupervisor`, independent of Gemini and the remote TPU.
+- **Optional admin usage view (`/admin`):** Set `ADMIN_EMAILS=you@example.com`, `TRUST_IAP_HEADERS=true` (only behind IAP/authenticating proxy — never on an unproxied port), and `TELEMETRY_GCS_BUCKET=<private-telemetry-bucket>` (with a 90-day lifecycle rule, separate from the read-only assets bucket). Non-admins never see the Admin tab and receive HTTP `403` on `/admin` and `/api/admin/telemetry`. Raw audio PCM and viewport snapshots are never logged.
+- **WAN / IAP heartbeat tolerance:** Pass `--client-heartbeat-timeout-s 5.0` on Cloud Run / remote IAP deployments so brief Wi-Fi jitter or Chrome's 1 s background-tab timer throttle does not prematurely cancel an active VLA approach. WebSocket disconnects and the onboard 0.35 s velocity watchdog still stop motion immediately.

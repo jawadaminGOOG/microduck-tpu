@@ -38,11 +38,12 @@ import math
 import os
 import secrets
 import stat
+import statistics
 import struct
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -73,6 +74,14 @@ from microduck_tpu.relay.session import (
     ToolCall,
 )
 from microduck_tpu.relay.sim_daemon import BamDuckBodyServer, DaemonTick, SimRobotDaemon
+from microduck_tpu.relay.telemetry import (
+    TelemetryKind,
+    UsageTracker,
+    now_iso,
+    parse_admin_emails,
+    resolve_iap_user,
+    summarize_events,
+)
 from microduck_tpu.vla.chunk_buffer import ActionChunkBuffer
 from microduck_tpu.vla.contract import (
     DEFAULT_APPROACH_HEAD_PITCH_RAD,
@@ -1113,6 +1122,8 @@ class LiveSimController:
         self._latest_head_cam_jpeg: bytes | None = None
         self._head_cam_seq: int = 0
         self._head_cam_inflight: dict[tuple[int, int], asyncio.Future[bytes | None]] = {}
+        self._telemetry: UsageTracker | None = None
+        self._current_actor: str | None = None
         self._last_daemon_tick: DaemonTick | None = None
         self._home_pose = np.asarray(L.HOME_POSE, dtype=np.float32)
 
@@ -1275,6 +1286,27 @@ class LiveSimController:
             if reason:
                 self._record_audit("info", f"Action queue cleared ({had} pending: {reason})")
         return had
+
+    def set_telemetry(self, tracker: UsageTracker | None) -> None:
+        with self._lock:
+            self._telemetry = tracker
+
+    def note_actor(self, actor: str | None) -> None:
+        with self._lock:
+            self._current_actor = actor
+
+    def _record_telemetry(
+        self,
+        kind: TelemetryKind,
+        text: str = "",
+        meta: dict[str, Any] | None = None,
+        *,
+        user: str | None = None,
+    ) -> None:
+        tracker = self._telemetry
+        if tracker is None:
+            return
+        tracker.record(user=user, kind=kind, text=text, meta=meta)
 
     def _record_audit(self, level: str, message: str, *, detail: dict[str, Any] | None = None) -> dict[str, Any]:
         # Caller holds self._lock.
@@ -1687,6 +1719,16 @@ class LiveSimController:
             if reset_pose:
                 self.body.reset()
                 self.daemon.reset_state()
+                self._prev_tof_band = "clear"
+                self._prev_skill_key = ("walk", "idle")
+            self._latest_head_cam_jpeg = None
+            if self._vla_grounder is not None:
+                self._head_cam_seq += 1
+                self._vla_overlay = self._empty_vla_overlay()
+                self._vla_overlay["head_cam_seq"] = self._head_cam_seq
+            ps = self._pipeline.reset(self._active_backend_id)
+            self._active_pipeline_trace_id = self._pipeline.trace_id
+            self._emit_event(ps)
             self.daemon.enable(kp=200)
             self._last_summary = f"E-STOP cleared by {op}"
             self._record_audit("safety", f"E-STOP reset by operator '{op}'")
@@ -1719,10 +1761,10 @@ class LiveSimController:
                 self._vla_overlay["head_cam_seq"] = self._head_cam_seq
             self._prev_tof_band = "clear"
             self._prev_skill_key = ("walk", "idle")
-            ps = self._pipeline.reset(self._active_backend_id)
-            self._active_pipeline_trace_id = self._pipeline.trace_id
-            self._emit_event(ps)
             if not self.daemon.supervisor.estop.engaged:
+                ps = self._pipeline.reset(self._active_backend_id)
+                self._active_pipeline_trace_id = self._pipeline.trace_id
+                self._emit_event(ps)
                 self.daemon.enable(kp=200)
                 self._last_summary = "Reset to STAND"
                 self._record_audit("info", "Simulation reset to STAND")
@@ -2103,6 +2145,8 @@ class LiveSimController:
             "head_cam_seq": self._head_cam_seq,
         }
         try:
+            vla_actor = self._current_actor
+            vla_scenario = self._active_scenario_id
             self._vla_executor.submit(
                 self._vla_worker_loop,
                 run_id,
@@ -2112,6 +2156,8 @@ class LiveSimController:
                 target,
                 follow_up_skill,
                 stop_radius_m,
+                vla_actor,
+                vla_scenario,
             )
         except RuntimeError as exc:
             self._vla_active = False
@@ -2140,7 +2186,37 @@ class LiveSimController:
         target: str,
         follow_up_skill: str | None,
         stop_radius_m: float,
+        actor: str | None = None,
+        scenario_id: str | None = None,
     ) -> None:
+        vlm_lats: list[float] = []
+        last_cycle = 0
+        tel_recorded = False
+
+        def _finish_tel(outcome: str, *, reason: str | None = None) -> None:
+            nonlocal tel_recorded
+            if tel_recorded:
+                return
+            tel_recorded = True
+            med = round(statistics.median(vlm_lats), 1) if vlm_lats else None
+            self._record_telemetry(
+                "vla",
+                target,
+                {
+                    "outcome": outcome,
+                    "reason": reason,
+                    "cycles": last_cycle,
+                    "follow_up_skill": follow_up_skill,
+                    "scenario": scenario_id,
+                    "median_vlm_ms": med,
+                },
+                user=actor,
+            )
+
+        def _cancel_reason() -> str | None:
+            st = str(self._vla_overlay.get("status") or "").strip()
+            return st if st and st not in ("arrived", "tracking", "searching", "starting", "idle") else None
+
         # Brief settle so head pitches down before grabbing the first head_camera frame.
         if cancel_evt.wait(0.22):
             return
@@ -2159,6 +2235,7 @@ class LiveSimController:
         for cycle in range(1, self._vla_max_cycles + 1):
             with self._lock:
                 if not self._vla_still_valid(run_id, epoch, cancel_evt):
+                    _finish_tel("cancelled", reason=_cancel_reason())
                     return
                 posture = self.daemon.last_posture
                 if posture != "standing":
@@ -2178,6 +2255,7 @@ class LiveSimController:
                     if ps is not None:
                         self._emit_event(ps)
                     self._record_audit("block", f"VLA halted (posture={posture})")
+                    _finish_tel("halted", reason=f"posture={posture}")
                     return
                 state_vec = self._build_vla_state_vec()
                 ps = self._pipeline.update(
@@ -2213,10 +2291,12 @@ class LiveSimController:
                     if ps is not None:
                         self._emit_event(ps)
                     self._record_audit("block", f"VLA camera render failed: {exc}")
+                    _finish_tel("render_error")
                 return
 
             with self._lock:
                 if not self._vla_still_valid(run_id, epoch, cancel_evt):
+                    _finish_tel("cancelled", reason=_cancel_reason())
                     return
                 self._latest_head_cam_jpeg = jpeg
                 self._head_cam_seq += 1
@@ -2249,10 +2329,14 @@ class LiveSimController:
                         self._emit_event(ps)
                     self._last_summary = f"VLA error: {short_err}"
                     self._record_audit("block", f"VLA endpoint error: {exc}")
+                    _finish_tel("error")
                 return
             call_ms = (time.monotonic() - t0) * 1000.0
             raw_lat = getattr(grounder, "last_latency_ms", None)
             vlm_ms = float(raw_lat) if isinstance(raw_lat, (int, float)) else call_ms
+            last_cycle = cycle
+            if math.isfinite(vlm_ms) and vlm_ms >= 0.0:
+                vlm_lats.append(vlm_ms)
 
             det = policy.last_detection
             dist = policy.last_dist_m
@@ -2262,6 +2346,7 @@ class LiveSimController:
 
             with self._lock:
                 if not self._vla_still_valid(run_id, epoch, cancel_evt):
+                    _finish_tel("cancelled", reason=_cancel_reason())
                     return
                 if not self.session.refresh_activity():
                     reason = self.session.close_reason or "session_timeout"
@@ -2376,6 +2461,7 @@ class LiveSimController:
                         self._record_audit("ok", f"VLA arrived at '{target}' (c{cycle})")
                     if ps is not None:
                         self._emit_event(ps)
+                    _finish_tel("tof_hold" if arrived_via_tof else "arrived")
                     return
 
                 if det is None:
@@ -2443,6 +2529,7 @@ class LiveSimController:
                         self._emit_event(ps)
                     self._last_summary = f"VLA could not see '{target}' — try Reset"
                     self._record_audit("warn", f"VLA lost target '{target}' after {missed_streak} misses")
+                    _finish_tel("lost")
                     return
 
                 ps = self._pipeline.update_many(
@@ -2459,6 +2546,8 @@ class LiveSimController:
 
             rem = 0.08 - (call_ms / 1000.0)
             if rem > 0.0 and cancel_evt.wait(rem):
+                with self._lock:
+                    _finish_tel("cancelled", reason=_cancel_reason())
                 return
 
         with self._lock:
@@ -2481,6 +2570,7 @@ class LiveSimController:
                 self._emit_event(ps)
             self._last_summary = f"VLA timed out approaching '{target}'"
             self._record_audit("warn", f"VLA timed out after {self._vla_max_cycles} cycles")
+            _finish_tel("timeout")
 
     # ---- Non-blocking voice/text turns ----
 
@@ -3033,14 +3123,43 @@ def create_app(
     *,
     static_dir: str | Path = DEFAULT_STATIC_DIR,
     vendor_dir: str | Path | None = None,
+    fonts_dir: str | Path | None = None,
     manage_lifecycle: bool = True,
+    admin_emails: Sequence[str] | str | None = None,
+    trust_iap_headers: bool = False,
+    telemetry: UsageTracker | None = None,
 ) -> web.Application:
     """Build the single-port ``aiohttp`` application for Microduck Live."""
     static_root = Path(static_dir).resolve()
     vendor_root = (Path(vendor_dir) if vendor_dir is not None else default_threejs_dir()).resolve()
+    fonts_root = (Path(fonts_dir) if fonts_dir is not None else default_fonts_dir()).resolve()
+    admins = parse_admin_emails(admin_emails)
+    if telemetry is not None:
+        controller.set_telemetry(telemetry)
     active_ws: set[web.WebSocketResponse] = set()
+    live_clients: dict[int, tuple[str, str]] = {}
     max_mjpeg_streams = 3
     active_mjpeg_streams = 0
+
+    def _caller_me(request: web.Request) -> dict[str, Any]:
+        email = resolve_iap_user(request.headers, trust_iap_headers=trust_iap_headers)
+        return {"email": email, "is_admin": bool(email is not None and email in admins)}
+
+    def _live_users_snapshot() -> list[dict[str, Any]]:
+        grouped: dict[str, dict[str, Any]] = {}
+        for user_label, connected_at in live_clients.values():
+            rec = grouped.get(user_label)
+            if rec is None:
+                grouped[user_label] = {
+                    "user": user_label,
+                    "connected_at": connected_at,
+                    "connections": 1,
+                }
+            else:
+                rec["connections"] += 1
+                if connected_at < rec["connected_at"]:
+                    rec["connected_at"] = connected_at
+        return sorted(grouped.values(), key=lambda x: x["connected_at"], reverse=True)
 
     async def on_response_prepare(_request: web.Request, resp: web.StreamResponse) -> None:
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -3089,7 +3208,7 @@ def create_app(
         ctype = ALLOWED_FONT_SUFFIXES.get(Path(name).suffix.lower())
         if ctype is None:
             raise web.HTTPNotFound()
-        for candidate_root in ((static_root / "fonts").resolve(), default_fonts_dir().resolve()):
+        for candidate_root in ((static_root / "fonts").resolve(), fonts_root):
             path = (candidate_root / name).resolve()
             if path.parent == candidate_root and path.is_file():
                 return web.Response(
@@ -3113,11 +3232,63 @@ def create_app(
             headers={"Content-Type": ctype, "Cache-Control": "public, max-age=86400"},
         )
 
-    async def handle_scene(_request: web.Request) -> web.Response:
+    async def handle_admin_index(request: web.Request) -> web.Response:
+        me = _caller_me(request)
+        if not me["is_admin"]:
+            return web.Response(
+                status=403,
+                text=(
+                    "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+                    "<title>Admin access required · Microduck Live</title>"
+                    "<link rel='stylesheet' href='/static/styles.css'></head>"
+                    "<body class='admin-denied-body'><main class='admin-denied-card'>"
+                    "<h1>Admin access required</h1>"
+                    "<p>This view is restricted to configured admins.</p>"
+                    "<a href='/'>Return to Microduck Live</a>"
+                    "</main></body></html>"
+                ),
+                content_type="text/html",
+                charset="utf-8",
+                headers={"Cache-Control": "no-store"},
+            )
+        return await handle_index(request)
+
+    async def handle_me(request: web.Request) -> web.Response:
+        return web.json_response(_caller_me(request), headers={"Cache-Control": "no-store"})
+
+    async def handle_admin_telemetry(request: web.Request) -> web.Response:
+        if not _is_same_origin(request):
+            raise web.HTTPForbidden(text="Cross-origin admin request rejected.")
+        me = _caller_me(request)
+        if not me["is_admin"]:
+            raise web.HTTPForbidden(text="Admin access required.")
+        raw_days = request.query.get("days", "30")
+        try:
+            days = max(1, min(90, int(raw_days)))
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text="days must be an integer between 1 and 90.") from exc
+        exclude_self = request.query.get("exclude_self", "false").strip().lower() in ("1", "true", "yes")
+        excl = me["email"] if exclude_self else None
+        live = _live_users_snapshot()
+        if telemetry is None:
+            summary = summarize_events([], days=days, exclude_user=excl, live_users=live, store_backend="disabled")
+        else:
+            loop = asyncio.get_running_loop()
+            summary = await loop.run_in_executor(
+                None,
+                lambda: telemetry.summarize(days=days, exclude_user=excl, live_users=live),
+            )
+        return web.json_response(summary, headers={"Cache-Control": "no-store"})
+
+    async def handle_scene(request: web.Request) -> web.Response:
+        me = _caller_me(request)
+        if telemetry is not None:
+            telemetry.record(user=me["email"], kind="visit", text="Opened Microduck Live", meta={"surface": "stage"})
         payload = {
             "scene": controller.scene_meta,
             "config": controller.get_config_payload(),
             "state": controller.get_latest_state(),
+            "me": me,
         }
         return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
@@ -3203,6 +3374,7 @@ def create_app(
         ws: web.WebSocketResponse,
         msg: dict[str, Any],
         pending_turns: set[asyncio.Task[None]],
+        ws_user: str | None = None,
     ) -> None:
         op = msg.get("op")
         if op in ("ping", "heartbeat"):
@@ -3236,7 +3408,28 @@ def create_app(
             # socket is still processed immediately while Gemini is thinking.
             async def _run_text() -> None:
                 try:
+                    t0 = time.monotonic()
+                    controller.note_actor(ws_user)
                     res = await controller.submit_utterance(text, trigger=raw_trigger, snapshot_jpeg=snap)
+                    if telemetry is not None:
+                        tools = [
+                            str(r.get("tool"))
+                            for r in (res.get("records") or [])
+                            if isinstance(r, dict) and r.get("accepted")
+                        ]
+                        telemetry.record(
+                            user=ws_user,
+                            kind="command",
+                            text=text,
+                            meta={
+                                "backend": res.get("backend") or controller._active_backend_id,
+                                "trigger": raw_trigger,
+                                "scenario": controller._active_scenario_id,
+                                "tools": tools,
+                                "ok": bool(res.get("ok")),
+                                "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                            },
+                        )
                     if not res.get("ok") and not ws.closed:
                         await ws.send_json(res)
                 except (TypeError, ValueError) as exc:
@@ -3267,7 +3460,29 @@ def create_app(
 
             async def _run_audio() -> None:
                 try:
+                    t0 = time.monotonic()
+                    controller.note_actor(ws_user)
                     res = await controller.submit_audio_pcm(pcm, sample_rate_hz=sr, snapshot_jpeg=snap)
+                    if telemetry is not None:
+                        dur_s = round(len(pcm) / max(1, 2 * int(sr)), 1)
+                        tools = [
+                            str(r.get("tool"))
+                            for r in (res.get("records") or [])
+                            if isinstance(r, dict) and r.get("accepted")
+                        ]
+                        telemetry.record(
+                            user=ws_user,
+                            kind="command",
+                            text=f"[voice {dur_s:.1f}s]",
+                            meta={
+                                "backend": res.get("backend") or controller._active_backend_id,
+                                "trigger": "audio_pcm",
+                                "scenario": controller._active_scenario_id,
+                                "tools": tools,
+                                "ok": bool(res.get("ok")),
+                                "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                            },
+                        )
                     if not res.get("ok") and not ws.closed:
                         await ws.send_json(res)
                 except (TypeError, ValueError) as exc:
@@ -3287,7 +3502,10 @@ def create_app(
             return
 
         if op == "quick_skill":
-            res = controller.run_quick_skill(msg.get("name", ""), hold_s=msg.get("hold_s"))
+            sk_name = str(msg.get("name", ""))
+            res = controller.run_quick_skill(sk_name, hold_s=msg.get("hold_s"))
+            if telemetry is not None:
+                telemetry.record(user=ws_user, kind="skill", text=sk_name, meta={"ok": bool(res.get("ok"))})
             await ws.send_json({"type": "ack", "op": op, **res})
         elif op == "stop":
             res = controller.stop_motion()
@@ -3296,7 +3514,10 @@ def create_app(
             res = controller.close_session()
             await ws.send_json({"type": "ack", "op": op, **res})
         elif op == "estop":
-            res = controller.trigger_estop(str(msg.get("reason", "operator_estop")))
+            reason = str(msg.get("reason", "operator_estop"))
+            res = controller.trigger_estop(reason)
+            if telemetry is not None:
+                telemetry.record(user=ws_user, kind="safety", text=f"E-STOP ({reason})", meta={"action": "estop"})
             await ws.send_json({"type": "ack", "op": op, **res})
         elif op == "reset_estop":
             raw_op = msg.get("operator")
@@ -3306,9 +3527,18 @@ def create_app(
             if not isinstance(raw_reset_pose, bool):
                 raise TypeError("reset_pose must be a boolean.")
             res = controller.reset_estop(operator=raw_op, reset_pose=raw_reset_pose)
+            if telemetry is not None:
+                telemetry.record(
+                    user=ws_user,
+                    kind="safety",
+                    text=f"E-STOP cleared ({raw_op.strip()[:80]})",
+                    meta={"action": "reset_estop", "operator": raw_op.strip()[:80]},
+                )
             await ws.send_json({"type": "ack", "op": op, **res})
         elif op == "reset_sim":
             res = controller.reset_sim()
+            if telemetry is not None:
+                telemetry.record(user=ws_user, kind="safety", text="Reset to STAND", meta={"action": "reset_sim"})
             await ws.send_json({"type": "ack", "op": op, **res})
         elif op == "set_obstacle":
             raw_rel = msg.get("relative", False)
@@ -3325,13 +3555,19 @@ def create_app(
             res = controller.set_led_fault(enabled=msg.get("enabled"))
             await ws.send_json({"type": "ack", "op": op, **res})
         elif op == "set_backend":
-            res = controller.set_backend(str(msg.get("backend", "")))
+            be_id = str(msg.get("backend", ""))
+            res = controller.set_backend(be_id)
+            if telemetry is not None and res.get("ok"):
+                telemetry.record(user=ws_user, kind="backend", text=be_id, meta={"ok": True})
             await ws.send_json({"type": "ack", "op": op, **res})
         elif op == "set_scenario":
             raw_reset = msg.get("reset_robot", True)
             if not isinstance(raw_reset, bool):
                 raise TypeError("reset_robot must be a boolean.")
-            res = controller.set_scenario(str(msg.get("scenario_id", "")), reset_robot=raw_reset)
+            sc_id = str(msg.get("scenario_id", ""))
+            res = controller.set_scenario(sc_id, reset_robot=raw_reset)
+            if telemetry is not None and res.get("ok"):
+                telemetry.record(user=ws_user, kind="scenario", text=sc_id, meta={"ok": True})
             await ws.send_json({"type": "ack", "op": op, **res})
         else:
             await ws.send_json({"type": "error", "code": "unknown_op", "message": f"Unknown op: {op!r}"})
@@ -3344,7 +3580,11 @@ def create_app(
         active_ws.add(ws)
         loop = asyncio.get_running_loop()
         ev_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
+        ws_user = _caller_me(request)["email"]
         cid = id(ws)
+        live_clients[cid] = (ws_user or "anonymous", now_iso())
+        if telemetry is not None:
+            telemetry.record(user=ws_user, kind="visit", text="Connected live session", meta={"surface": "stage"})
         controller.register_client(cid, loop, ev_queue)
         await ws.send_str(json.dumps(controller.get_pipeline_snapshot(), separators=(",", ":")))
         sc_snap = controller.get_scenario_snapshot()
@@ -3390,7 +3630,7 @@ def create_app(
                         await ws.send_json({"type": "error", "code": "invalid_request", "message": "Expected JSON object."})
                         continue
                     try:
-                        await _handle_ws_op(ws, parsed, pending_turns)
+                        await _handle_ws_op(ws, parsed, pending_turns, ws_user=ws_user)
                     except (TypeError, ValueError) as exc:
                         code = "payload_too_large" if "exceeds" in str(exc) else "invalid_request"
                         await ws.send_json({"type": "error", "code": code, "message": str(exc)})
@@ -3412,13 +3652,18 @@ def create_app(
                 t.cancel()
             await asyncio.gather(state_task, event_task, *pending_turns, return_exceptions=True)
             controller.unregister_client(cid, ev_queue)
+            live_clients.pop(cid, None)
             active_ws.discard(ws)
         return ws
 
     app.router.add_get("/", handle_index)
+    app.router.add_get("/admin", handle_admin_index)
+    app.router.add_get("/admin/", handle_admin_index)
     app.router.add_get("/static/{name}", handle_static)
     app.router.add_get("/static/fonts/{name}", handle_font)
     app.router.add_get("/vendor/{name}", handle_vendor)
+    app.router.add_get("/api/me", handle_me)
+    app.router.add_get("/api/admin/telemetry", handle_admin_telemetry)
     app.router.add_get("/api/scene", handle_scene)
     app.router.add_get("/api/mesh/{id}.bin", handle_mesh)
     app.router.add_get("/api/health", handle_health)
@@ -3435,6 +3680,8 @@ def create_app(
             await ws.close(code=1001, message=b"server shutdown")
         if manage_lifecycle:
             controller.close()
+        if telemetry is not None:
+            telemetry.close()
 
     app.on_startup.append(_on_startup)
     app.on_shutdown.append(_on_shutdown)

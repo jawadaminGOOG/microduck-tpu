@@ -1,0 +1,39 @@
+# Keep the Docker/Cloud Build context minimal and free of local virtualenvs,
+# git history, weights, private configs, and CC BY-NC-SA 4.0 MJCF/STL meshes.
+.git
+.gitignore
+.dockerignore
+.venv
+.venv-*
+__pycache__
+**/__pycache__
+*.py[cod]
+*.egg-info
+dist
+build
+.pytest_cache
+.ruff_cache
+.impeccable
+
+# Local training outputs, weights, and cached third-party assets (mounted at /assets)
+assets_cache
+checkpoints
+runs
+skill_bank
+candidates
+review_queue
+showcase_out
+progressions
+docs
+tests
+deploy
+*.stl
+*.onnx
+*.pt
+*.pkl
+*.safetensors
+*.npz
+*.parquet
+*.mp4
+*.gif
+*.log

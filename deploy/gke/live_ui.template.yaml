@@ -52,6 +52,8 @@ spec:
             - /assets/mjcf
             - --threejs-dir
             - /assets/threejs
+            - --fonts-dir
+            - /assets/fonts
             - --backend
             - gemini_vla
             - --vertexai

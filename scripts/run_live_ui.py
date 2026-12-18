@@ -99,17 +99,45 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--variant", default="groundcontact", choices=["groundcontact", "allcollisions", "walk"])
     parser.add_argument("--assets-dir", default=None, type=Path, help="Optional Microduck MJCF/STL directory.")
     parser.add_argument("--threejs-dir", default=None, type=Path, help="Optional cached Three.js ES module dir.")
+    parser.add_argument("--fonts-dir", default=None, type=Path, help="Optional cached webfont dir.")
     parser.add_argument("--obstacle-x", default=0.58, type=float, help="Initial obstacle X in meters (<=0 disables).")
     parser.add_argument("--no-obstacle", action="store_true", help="Start with the obstacle hidden.")
     parser.add_argument("--renderer", choices=["webgl", "mjpeg"], default="webgl", help="Default viewport renderer.")
     parser.add_argument("--no-mjpeg", action="store_true", help="Disable the /api/frame.mjpg EGL fallback.")
     parser.add_argument("--stream-hz", default=30.0, type=float, help="WebSocket pose stream rate (1-50 Hz).")
+    parser.add_argument(
+        "--client-heartbeat-timeout-s",
+        default=1.0,
+        type=float,
+        help="Browser heartbeat timeout in seconds before cancelling active motion/VLA (0.1-30; use 5.0 over WAN/IAP).",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (loopback only unless --allow-remote).")
     parser.add_argument("--port", default=8765, type=int, help="HTTP + WebSocket port.")
     parser.add_argument(
         "--allow-remote",
         action="store_true",
         help="Allow binding a non-loopback --host (WARNING: this server has no authentication).",
+    )
+    parser.add_argument(
+        "--admin-emails",
+        default=os.environ.get("ADMIN_EMAILS"),
+        help="Comma-separated allowlist of admin emails allowed to view /admin (or env ADMIN_EMAILS).",
+    )
+    parser.add_argument(
+        "--trust-iap-headers",
+        action="store_true",
+        help="Trust X-Goog-Authenticated-User-Email from Identity-Aware Proxy (or env TRUST_IAP_HEADERS=true).",
+    )
+    parser.add_argument(
+        "--telemetry-gcs-bucket",
+        default=os.environ.get("TELEMETRY_GCS_BUCKET"),
+        help="Private GCS bucket for persistent admin usage telemetry (or env TELEMETRY_GCS_BUCKET).",
+    )
+    parser.add_argument(
+        "--telemetry-dir",
+        default=Path(os.environ["TELEMETRY_DIR"]) if os.environ.get("TELEMETRY_DIR") else None,
+        type=Path,
+        help="Local directory for persistent admin usage telemetry shards (or env TELEMETRY_DIR).",
     )
     parser.add_argument("--seed", default=0, type=int)
     return parser.parse_args(argv)
@@ -263,6 +291,10 @@ def main(argv: list[str] | None = None) -> None:
             skills.append(sk)
             seen.add(sk.name)
 
+    if not (0.1 <= float(args.client_heartbeat_timeout_s) <= 30.0):
+        raise SystemExit(
+            f"ERROR: --client-heartbeat-timeout-s must be in [0.1, 30.0], got {args.client_heartbeat_timeout_s!r}."
+        )
     obstacle_x = None if (args.no_obstacle or args.obstacle_x <= 0.0) else float(args.obstacle_x)
     controller = LiveSimController(
         walk_onnx=args.walk_onnx,
@@ -273,6 +305,7 @@ def main(argv: list[str] | None = None) -> None:
         assets_dir=args.assets_dir,
         obstacle_x_m=obstacle_x,
         stream_hz=args.stream_hz,
+        client_heartbeat_timeout_s=float(args.client_heartbeat_timeout_s),
         seed=args.seed,
         enable_mjpeg=not args.no_mjpeg,
         default_renderer=args.renderer,
@@ -280,7 +313,26 @@ def main(argv: list[str] | None = None) -> None:
         vla_model_label=args.vla_model if vla_grounder is not None else "",
         initial_scenario=args.scenario,
     )
-    app = create_app(controller, vendor_dir=vendor_dir)
+    trust_iap = bool(args.trust_iap_headers) or os.environ.get("TRUST_IAP_HEADERS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    telemetry_tracker = None
+    if args.admin_emails or args.telemetry_gcs_bucket or args.telemetry_dir is not None:
+        from microduck_tpu.relay.telemetry import TelemetryStore, UsageTracker
+
+        telemetry_tracker = UsageTracker(
+            TelemetryStore(gcs_bucket=args.telemetry_gcs_bucket, local_dir=args.telemetry_dir)
+        )
+    app = create_app(
+        controller,
+        vendor_dir=vendor_dir,
+        fonts_dir=args.fonts_dir,
+        admin_emails=args.admin_emails,
+        trust_iap_headers=trust_iap,
+        telemetry=telemetry_tracker,
+    )
     vla_note = f", vla={args.vla_url}" if vla_grounder is not None else ""
     print(
         f"[live-ui] Open http://localhost:{args.port}  (backend={active_backend}, skills={len(skills)}{vla_note})",

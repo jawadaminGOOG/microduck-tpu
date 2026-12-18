@@ -459,8 +459,17 @@ def test_live_ui_http_ws_safety_and_security(tmp_path: Path) -> None:
             client_heartbeat_timeout_s=0.4,
             enable_mjpeg=False,
         )
-        app = create_app(ctrl, static_dir=static_dir)
+        fonts_dir = tmp_path / "fonts"
+        fonts_dir.mkdir()
+        (fonts_dir / "cabin-latin-var.woff2").write_bytes(b"wOF2stub")
+        (tmp_path / "secret.woff2").write_bytes(b"nope")
+        app = create_app(ctrl, static_dir=static_dir, fonts_dir=fonts_dir)
         async with TestClient(TestServer(app)) as client:
+            rf = await client.get("/static/fonts/cabin-latin-var.woff2")
+            assert rf.status == 200
+            assert rf.headers["Content-Type"] == "font/woff2"
+            assert await rf.read() == b"wOF2stub"
+            assert (await client.get("/static/fonts/..%2Fsecret.woff2")).status in (400, 404)
             # 1. GET / sets CSP nonce & security headers
             r = await client.get("/")
             assert r.status == 200
@@ -1500,6 +1509,9 @@ def test_live_controller_vla_lifecycle_and_head_cam(tmp_path: Path) -> None:
                 assert st_map["safety"] == "blocked" and st_map["policy"] == "blocked"
                 ctrl.reset_estop(operator="tester", reset_pose=True)
                 ctrl._step_once()
+                st_map_clr = {s["id"]: s["status"] for s in ctrl.get_pipeline_snapshot()["stages"]}
+                assert st_map_clr["safety"] == "idle" and st_map_clr["policy"] == "idle"
+                assert ctrl._vla_overlay["status"] == "idle"
 
                 # Session timeout during _execute_turn_sync deterministically cancels _vla_active
                 res_vla2 = await ctrl.submit_utterance("go orange", trigger="text")
