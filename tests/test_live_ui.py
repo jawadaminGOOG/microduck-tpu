@@ -1524,3 +1524,65 @@ def test_live_controller_vla_lifecycle_and_head_cam(tmp_path: Path) -> None:
             ctrl.close()
 
     asyncio.run(_run())
+
+
+def test_mjpeg_orphan_stream_closes_without_ws_and_caches_frames(tmp_path: Path) -> None:
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from microduck_tpu.relay.web_server import _LazyMjpegRenderer
+
+    renders = {"n": 0}
+
+    class _StubMjpeg(_LazyMjpegRenderer):
+        def __init__(self) -> None:
+            super().__init__(body=None, min_interval_s=1.0)  # type: ignore[arg-type]
+
+        def _render_once(self) -> bytes:
+            renders["n"] += 1
+            return b"\xff\xd8\xff\xd9"
+
+    class _StubCtrl:
+        scene_meta: dict[str, Any] = {}
+        mesh_blobs: list[bytes] = []
+        mesh_gz_blobs: list[bytes] = []
+        _vla_grounder = None
+        _vla_active = False
+        _active_backend_id = "local_intent"
+        _active_scenario_id = None
+
+        def __init__(self, mjpeg: _StubMjpeg) -> None:
+            self.mjpeg = mjpeg
+
+        def get_latest_state(self) -> dict[str, Any]:
+            return {"seq": 1, "hz": 50.0, "estop": False, "skill_phase": "idle", "vx": 0.0, "wz": 0.0}
+
+        def get_config_payload(self) -> dict[str, Any]:
+            return {}
+
+    async def _run() -> None:
+        mjpeg = _StubMjpeg()
+        try:
+            # Frame cache coalesces rapid calls within min_interval_s into 1 render.
+            f1 = await mjpeg.render_jpeg()
+            f2 = await mjpeg.render_jpeg()
+            assert f1 == f2 == b"\xff\xd8\xff\xd9"
+            assert renders["n"] == 1
+            mjpeg.set_camera_preset("front")  # invalidates cache
+            await mjpeg.render_jpeg()
+            assert renders["n"] == 2
+
+            # Orphaned MJPEG stream (no open /ws client) closes cleanly after mjpeg_orphan_grace_s.
+            app = create_app(
+                _StubCtrl(mjpeg),  # type: ignore[arg-type]
+                manage_lifecycle=False,
+                mjpeg_orphan_grace_s=0.15,
+            )
+            async with TestClient(TestServer(app)) as client:
+                async with client.get("/api/frame.mjpg") as resp:
+                    assert resp.status == 200
+                    body = await asyncio.wait_for(resp.read(), timeout=3.0)
+                    assert b"--mduckframe" in body
+        finally:
+            mjpeg.close()
+
+    asyncio.run(_run())

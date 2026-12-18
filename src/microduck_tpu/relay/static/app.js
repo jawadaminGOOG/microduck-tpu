@@ -119,6 +119,7 @@ const appState = {
   ws: null,
   reconnectTimer: null,
   heartbeatTimer: null,
+  mjpegRetryTimer: null,
   config: null,
   sceneMeta: null,
   lastState: null,
@@ -1288,6 +1289,30 @@ function syncCameraButtonsForRenderer(mode) {
   }
 }
 
+function pauseMjpegStream() {
+  if (appState.mjpegRetryTimer) {
+    clearTimeout(appState.mjpegRetryTimer);
+    appState.mjpegRetryTimer = null;
+  }
+  if (ui.stageMjpeg && ui.stageMjpeg.hasAttribute('src')) {
+    ui.stageMjpeg.removeAttribute('src');
+  }
+}
+
+function syncMjpegStream() {
+  if (appState.rendererMode !== 'mjpeg' || !ui.stageMjpeg) {
+    pauseMjpegStream();
+    return;
+  }
+  if (appState.activeTab === 'admin' || document.hidden) {
+    pauseMjpegStream();
+    return;
+  }
+  if (!ui.stageMjpeg.hasAttribute('src')) {
+    ui.stageMjpeg.src = `/api/frame.mjpg?t=${Date.now()}`;
+  }
+}
+
 async function setRendererMode(mode) {
   const m = mode === 'mjpeg' && appState.config?.mjpeg_available ? 'mjpeg' : 'webgl';
   if (m === 'webgl' && !stage3d) {
@@ -1317,14 +1342,25 @@ async function setRendererMode(mode) {
       img.id = 'stage-mjpeg';
       img.className = 'stage-mjpeg';
       img.alt = 'Server-side EGL simulation stream';
+      img.addEventListener('error', () => {
+        if (!img.hasAttribute('src')) return;
+        if (appState.rendererMode !== 'mjpeg' || appState.activeTab === 'admin' || document.hidden) return;
+        if (appState.mjpegRetryTimer) return;
+        appState.mjpegRetryTimer = window.setTimeout(() => {
+          appState.mjpegRetryTimer = null;
+          if (ui.stageMjpeg === img && appState.rendererMode === 'mjpeg' && appState.activeTab !== 'admin' && !document.hidden) {
+            img.src = `/api/frame.mjpg?t=${Date.now()}`;
+          }
+        }, 1500);
+      });
       ui.stageCanvas.parentNode.insertBefore(img, ui.stageCanvas.nextSibling);
       ui.stageMjpeg = img;
     }
-    ui.stageMjpeg.src = `/api/frame.mjpg?t=${Date.now()}`;
-    ui.rendererNote.textContent = 'Server-side no-shadow EGL MJPEG fallback (~13.6 fps).';
+    syncMjpegStream();
+    ui.rendererNote.textContent = 'Server-side no-shadow EGL MJPEG fallback (~10-13 fps; pauses when hidden).';
   } else {
+    pauseMjpegStream();
     if (ui.stageMjpeg) {
-      ui.stageMjpeg.src = '';
       ui.stageMjpeg.remove();
       ui.stageMjpeg = null;
     }
@@ -2179,9 +2215,13 @@ function switchTab(tab, { pushHistory = true } = {}) {
     }
   }
   if (isAdminTab) {
+    pauseMjpegStream();
     loadAdminTelemetry();
-  } else if (prevTab === 'admin' && stage3d) {
-    requestAnimationFrame(() => stage3d.resize());
+  } else {
+    syncMjpegStream();
+    if (prevTab === 'admin' && stage3d) {
+      requestAnimationFrame(() => stage3d.resize());
+    }
   }
 }
 
@@ -2239,6 +2279,8 @@ function bindEvents() {
     const isAdminPath = window.location.pathname === '/admin' || window.location.pathname === '/admin/';
     switchTab(isAdminPath && appState.me.is_admin ? 'admin' : 'stage', { pushHistory: false });
   });
+  document.addEventListener('visibilitychange', () => syncMjpegStream());
+  window.addEventListener('pagehide', () => pauseMjpegStream());
 
   ui.btnBackendLocal.addEventListener('click', () => {
     clearPendingPrompt();

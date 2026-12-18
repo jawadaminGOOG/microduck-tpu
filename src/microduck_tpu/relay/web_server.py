@@ -779,10 +779,22 @@ def _describe_backend(name: str) -> dict[str, Any]:
 class _LazyMjpegRenderer:
     """Single-thread lazy EGL renderer for the optional ``/api/frame.mjpg`` fallback."""
 
-    def __init__(self, body: BamDuckBodyServer, *, width: int = 960, height: int = 600) -> None:
+    def __init__(
+        self,
+        body: BamDuckBodyServer,
+        *,
+        width: int = 960,
+        height: int = 600,
+        min_interval_s: float | None = None,
+    ) -> None:
         self._body = body
         self._width = width
         self._height = height
+        if min_interval_s is None:
+            is_osmesa = os.environ.get("MUJOCO_GL", "").strip().lower() == "osmesa"
+            self._min_interval_s = 0.06 if is_osmesa else 0.02
+        else:
+            self._min_interval_s = max(0.0, float(min_interval_s))
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="mduck-egl")
         self._renderer: Any = None
         self._cam: Any = None
@@ -792,16 +804,23 @@ class _LazyMjpegRenderer:
         self._cam_preset: str = "follow"
         self._has_props: bool = False
         self._state_lock = threading.Lock()
+        self._last_jpeg: tuple[float, bytes] | None = None
+        self._inflight_jpeg: concurrent.futures.Future[bytes] | None = None
         self._closed = False
 
     def set_camera_preset(self, mode: str) -> None:
         if mode in ("follow", "front", "side"):
             with self._state_lock:
-                self._cam_preset = mode
+                if self._cam_preset != mode:
+                    self._cam_preset = mode
+                    self._last_jpeg = None
 
     def set_has_props(self, has_props: bool) -> None:
         with self._state_lock:
-            self._has_props = bool(has_props)
+            val = bool(has_props)
+            if self._has_props != val:
+                self._has_props = val
+                self._last_jpeg = None
 
     def _render_once(self) -> bytes:
         with self._state_lock:
@@ -920,8 +939,23 @@ class _LazyMjpegRenderer:
         with self._state_lock:
             if self._closed:
                 raise RuntimeError("MJPEG renderer is closed.")
-            fut = self._executor.submit(self._render_once)
-        return await asyncio.wrap_future(fut)
+            now = time.monotonic()
+            if (
+                self._min_interval_s > 0.0
+                and self._last_jpeg is not None
+                and (now - self._last_jpeg[0]) < self._min_interval_s
+            ):
+                return self._last_jpeg[1]
+            fut = self._inflight_jpeg
+            if fut is None or fut.done():
+                fut = self._executor.submit(self._render_once)
+                self._inflight_jpeg = fut
+        data = await asyncio.wrap_future(fut)
+        with self._state_lock:
+            self._last_jpeg = (time.monotonic(), data)
+            if self._inflight_jpeg is fut:
+                self._inflight_jpeg = None
+        return data
 
     def close(self) -> None:
         with self._state_lock:
@@ -3128,6 +3162,7 @@ def create_app(
     admin_emails: Sequence[str] | str | None = None,
     trust_iap_headers: bool = False,
     telemetry: UsageTracker | None = None,
+    mjpeg_orphan_grace_s: float = 10.0,
 ) -> web.Application:
     """Build the single-port ``aiohttp`` application for Microduck Live."""
     static_root = Path(static_dir).resolve()
@@ -3342,16 +3377,47 @@ def create_app(
         )
         try:
             await resp.prepare(request)
+            is_osmesa = os.environ.get("MUJOCO_GL", "").strip().lower() == "osmesa"
+            orphan_grace = max(0.0, float(mjpeg_orphan_grace_s))
+            no_ws_since: float | None = None
+            last_active_ts = time.monotonic()
             while True:
+                if request.transport is None or request.transport.is_closing():
+                    break
+                now = time.monotonic()
+                if not active_ws:
+                    if no_ws_since is None:
+                        no_ws_since = now
+                    elif (now - no_ws_since) >= orphan_grace:
+                        break
+                else:
+                    no_ws_since = None
                 jpg = await controller.mjpeg.render_jpeg()
                 part = (
                     f"--{boundary}\r\n"
                     "Content-Type: image/jpeg\r\n"
                     f"Content-Length: {len(jpg)}\r\n\r\n"
                 ).encode("ascii") + jpg + b"\r\n"
-                await resp.write(part)
-                await asyncio.sleep(0.05)
-        except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, RuntimeError):
+                await asyncio.wait_for(resp.write(part), timeout=5.0)
+                if is_osmesa:
+                    st = controller.get_latest_state()
+                    busy = bool(
+                        controller._vla_active
+                        or (
+                            st is not None
+                            and (
+                                st.get("skill_phase") not in (None, "idle")
+                                or abs(float(st.get("vx") or 0.0)) > 0.02
+                                or abs(float(st.get("wz") or 0.0)) > 0.05
+                            )
+                        )
+                    )
+                    if busy:
+                        last_active_ts = now
+                    await asyncio.sleep(0.08 if (now - last_active_ts) < 1.5 else 0.35)
+                else:
+                    await asyncio.sleep(0.05)
+        except (asyncio.CancelledError, asyncio.TimeoutError, ConnectionResetError, BrokenPipeError, RuntimeError):
             pass
         finally:
             active_mjpeg_streams -= 1
